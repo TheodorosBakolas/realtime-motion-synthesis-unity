@@ -1,0 +1,10 @@
+[RuntimeBenchmark] Synthesis latency | 2026-07-05 20:29:21 | STANDALONE BUILD | backend GPUCompute | warmup 20 | timed 200
+[RuntimeBenchmark] device: NVIDIA GeForce RTX 3060 Ti (Direct3D12)
+| Decoder | T | median ms | mean ms | p95 ms | min ms | per-frame ms (median) |
+|---|---:|---:|---:|---:|---:|---:|
+| Walk | 32 | 3,175 | 3,199 | 3,506 | 2,873 | 0,0992 |
+| Jump | 58 | 5,308 | 5,356 | 5,653 | 4,964 | 0,0915 |
+| Turn | 85 | 7,553 | 7,625 | 7,977 | 7,172 | 0,0889 |
+| LookOverShoulder | 122 | 17,259 | 17,478 | 19,006 | 15,997 | 0,1415 |
+| Categories | 32 | 4,469 | 4,483 | 4,724 | 4,223 | 0,1397 |
+[RuntimeBenchmark] Note: latency = SetInput + Schedule + ReadbackAndClone (full synchronous synthesis of a clip).

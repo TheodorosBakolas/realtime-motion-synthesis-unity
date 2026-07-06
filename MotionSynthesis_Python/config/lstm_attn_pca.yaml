@@ -1,0 +1,106 @@
+# Deployed training schedule for the lstm_attn_pca model.
+# Two-phase training: Phase 1 = full-sequence MSE warm-up, Phase 2 = full-sequence
+# training with geometry losses (volume + curvature + edge, with a geometry ramp).
+# Merged over default.yaml.
+
+architecture:
+  encoder:
+    dropout: 0.05
+  first_pose_encoder: {}
+  decoder:
+    fc_hidden: 128
+    pca_components: 64
+  conditioning:
+    category_size: 4
+
+training:
+  geometry_in_gradient: true
+  use_early_stopping: true
+  use_scheduler: true
+
+  phase1:
+    max_epochs: 3000
+    lr: 1.0e-3
+    weight_decay: 1.0e-4
+    patience: 500
+    scheduler_patience: 200
+    scheduler_factor: 0.5
+    min_lr: 1.0e-6
+    target_distper: 1.0
+    target_distper_min_epoch: 200
+    vol_weight: 0.0
+    curv_weight: 0.0
+    edge_weight: 0.0
+
+  phase2:
+    enabled: true
+    max_epochs: 5000
+    lr: 1.0e-4
+    weight_decay: 1.0e-4
+    patience: 500
+    scheduler_patience: 150
+    scheduler_factor: 0.5
+    min_lr: 1.0e-6
+    vol_weight: 0.01
+    curv_weight: 0.01
+    edge_weight: 0.02
+    geom_ramp_epochs: 300
+    fs_eval_interval: 5
+    distper_tolerance: 1.5
+
+  augmentation:
+    slerp_speed_variants: true
+    speed_factors: [0.8, 1.2]
+    bone_noise_sigma: 0.01
+
+  gpu:
+    amp: true
+    torch_compile: true
+    batch_size: 8
+    categories_batch_size: 4
+    pin_memory: true
+    num_workers: 2
+    grad_clip_max_norm: 50.0
+
+per_action:
+  Walk:
+    phase1:
+      target_distper: 0.6
+    phase2:
+      edge_weight: 0.005
+  Jump:
+    phase1:
+      target_distper: 1.0
+    phase2:
+      lr: 5.0e-5
+      patience: 300
+      vol_weight: 0.001
+      curv_weight: 0.001
+      edge_weight: 0.001
+      geom_ramp_epochs: 500
+  Turn:
+    phase1:
+      target_distper: 0.8
+    phase2:
+      max_epochs: 7000
+  LookOverShoulder:
+    phase1:
+      target_distper: 1.0
+    phase2:
+      max_epochs: 7000
+      patience: 700
+  Categories:
+    conditioning:
+      type: "film"
+    category_size: 4
+    phase1:
+      max_epochs: 7000
+      target_distper: 1.0
+      patience: 700
+    phase2:
+      max_epochs: 7000
+      patience: 700
+      vol_weight: 0.001
+      curv_weight: 0.001
+      edge_weight: 0.01
+      geom_ramp_epochs: 200

@@ -1,0 +1,150 @@
+# --- Character ---
+character:
+  name: "Paladin"
+  data_path: "npy_files/Paladin"           # relative to MotionSynthesis_Python
+  obj_path: "obj_files"                     # directory containing {name}_rest.obj files
+  # num_bones and num_vertices are auto-detected from data when omitted.
+  # Uncomment to override:
+  # num_bones: 67
+  # num_vertices: 7825
+
+# --- Actions ---
+actions:
+  - name: "Walk"
+    category_index: 3
+  - name: "Jump"
+    category_index: 2
+  - name: "Turn"
+    category_index: 1
+  - name: "LookOverShoulder"
+    category_index: 0
+
+# --- Architecture ---
+# The deployed model: bone encoder + first-pose encoder -> frame-level
+# cross-attention -> PCA-subspace decoder (with FiLM for the Categories model).
+# These values describe that fixed architecture; only the numeric sizes are tunable.
+architecture:
+  encoder:
+    hidden_size: 40
+    num_layers: 2
+    dropout: 0.05
+
+  first_pose_encoder:
+    proj_dim: 128
+    dropout: 0.1
+
+  decoder:
+    fc_hidden: 128
+    pca_components: 64
+
+  conditioning:
+    category_size: 4                        # one-hot size for the Categories model
+
+# --- Training ---
+training:
+  mode: "per_action"                        # "per_action" | "categories"
+
+  seed: 42
+  train_ratio: 0.8
+  geometry_in_gradient: true
+  use_early_stopping: true
+  use_scheduler: true
+
+  phase1:
+    enabled: true
+    max_epochs: 3000
+    lr: 1.0e-3
+    weight_decay: 1.0e-4
+    patience: 500
+    scheduler_patience: 200
+    scheduler_factor: 0.5
+    min_lr: 1.0e-6
+    target_distper: 1.0                     # stop Phase 1 early when DistPer <= this %
+    target_distper_min_epoch: 200           # don't stop before this epoch
+    mse_weight: 1.0
+    vol_weight: 0.0
+    curv_weight: 0.0
+    edge_weight: 0.0
+
+  phase2:
+    enabled: true                           # false = skip_phase2
+    max_epochs: 5000
+    lr: 1.0e-4
+    weight_decay: 1.0e-4
+    patience: 500
+    scheduler_patience: 150
+    scheduler_factor: 0.5
+    min_lr: 1.0e-6
+    vol_weight: 0.01
+    curv_weight: 0.01
+    edge_weight: 0.02
+    geom_ramp_epochs: 300
+    fs_eval_interval: 5                     # full-sequence eval every N epochs
+    distper_tolerance: 1.5                  # safety-net: revert if DistPer degrades by more than this %
+
+  augmentation:
+    slerp_speed_variants: true
+    speed_factors: [0.8, 1.2]
+    bone_noise_sigma: 0.01                  # Gaussian noise std on bone rotations (0 = off)
+
+  gpu:
+    amp: true                               # automatic mixed precision
+    torch_compile: true
+    batch_size: 8                           # per-action DataLoader batch size
+    categories_batch_size: 4                # categories DataLoader batch size
+    pin_memory: true
+    num_workers: 2
+    grad_clip_max_norm: 50.0
+
+# --- Per-action overrides ---
+# Keys here override the corresponding training.* values for the specific action.
+per_action:
+  Walk:
+    phase1:
+      target_distper: 0.6
+    phase2:
+      edge_weight: 0.005
+
+  Jump:
+    phase1:
+      target_distper: 1.0
+    phase2:
+      lr: 5.0e-5
+      patience: 300
+      vol_weight: 0.001
+      curv_weight: 0.001
+      edge_weight: 0.001
+      geom_ramp_epochs: 500
+
+  Turn:
+    phase2:
+      max_epochs: 7000
+    phase1:
+      target_distper: 0.8
+
+  LookOverShoulder:
+    phase2:
+      max_epochs: 7000
+      patience: 700
+    phase1:
+      target_distper: 1.0
+
+  Categories:
+    phase1:
+      max_epochs: 7000
+      target_distper: 1.0
+      patience: 700
+    phase2:
+      max_epochs: 7000
+      patience: 700
+      vol_weight: 0.001
+      curv_weight: 0.001
+      edge_weight: 0.01
+      geom_ramp_epochs: 200
+
+# --- Paths ---
+paths:
+  pca_basis: "pca_basis"
+  loss_plots: "losses"
+  training_history: "training_history"
+  training_history_file: "training_history.jsonl"

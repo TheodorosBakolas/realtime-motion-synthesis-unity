@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Secrets - NEVER commit (SSH keys, tokens)
+id_ed25519
+id_ed25519.pub
+*.pem
+*_rsa
+*_ed25519
+.gh_token
+.git-credentials
+
+# Bulk transfer/staging artifacts (regenerable, large)
+*.tar.gz
+*.zip
+chunks/
+
+# Local safety backup (do not commit)
+_BACKUP_cloud_results_*/
+
+# Generated model outputs (regenerable via `python main.py synthesis` / training)
+MotionSynthesis_Python/npy_files/Paladin/PaladinResults/
+MotionSynthesis_Python/npy_files/Paladin/synthesis_*.npy
+MotionSynthesis_Python/npy_files/Paladin/*_training.npy
+MotionSynthesis_Python/npy_files/Paladin/*_evaluation.npy
+MotionSynthesis_Python/npy_files/Paladin/*_test.npy
+MotionSynthesis_Python/plots/
+MotionSynthesis_Python/losses/
+MotionSynthesis_Python/training_history/
+MotionSynthesis_Python/trained_models/
+
+# Compiled Unity standalone build (regenerable from the Unity project)
+UnityBuilds/

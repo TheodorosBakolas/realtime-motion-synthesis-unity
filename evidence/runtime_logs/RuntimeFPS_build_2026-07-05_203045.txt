@@ -1,0 +1,4 @@
+[RuntimeBenchmark] Playback FPS | 2026-07-05 20:30:45 | STANDALONE BUILD | frames sampled 11355 over 5s
+[RuntimeBenchmark] device: NVIDIA GeForce RTX 3060 Ti; vSync=0; targetFrameRate=-1
+[RuntimeBenchmark] average FPS 2270,9 (mean frame 0,44 ms) | 1% low FPS 210,0
+[RuntimeBenchmark] Note: playback FPS is scene render rate; set vSync=0 for an uncapped measurement.
