@@ -21,5 +21,5 @@ To regenerate: run the Unity benchmark (it writes into `runtime_logs/`), or run
 `python compute_pca_adequacy.py` from `MotionSynthesis_Python/` (it rewrites
 `pca_adequacy.csv`).
 
-This branch reproduces the deployed model. The earlier architecture comparison
-lives on the `refactor` branch and in the git history.
+This repository reproduces the final model only. The earlier designs that the
+thesis compares it with aren't included here.

@@ -1,37 +1,65 @@
 # Real-Time Neural Motion Synthesis
 
-This project deforms a rigged character mesh in real time with a neural network,
-and blends between motions. For each action, a PyTorch model learns to turn a
-bone animation into the moving mesh. The trained decoders are exported to ONNX
-together with per-frame latent vectors, and a Unity app runs them live: it shows
-a small crowd (up to three characters, set in MultiCharacterController) and blends
-one motion into another (for example walk into jump) by interpolating the latents.
+A neural network that animates 3D characters live in Unity and blends their movements, for example from a walk into a jump.
 
-The model is called lstm_attn_pca after its main parts. It uses a bone encoder
-and a first-pose encoder that feed frame-level cross-attention, a PCA-subspace
-decoder (K = 64) that predicts a mesh delta from the rest pose, and FiLM
-conditioning for the multi-action "Categories" model.
+This is my master's thesis in Computer Science and Engineering at the University of Ioannina (2026), supervised by Professor Ioannis Fudos and graded 10/10.
 
-## Repository layout
+![Three armoured characters moving in the Unity app, with sliders for mixing their movements](images/app.png)
 
-| Path | What it is |
-|------|------------|
-| [MotionSynthesis_Python/](MotionSynthesis_Python/) | Python: training, evaluation, PCA, and ONNX/latent export. See its [README](MotionSynthesis_Python/README.md). |
-| `MotionSynthesis_Python/lstm_attn_pca_model/` | The deployed checkpoints with their ONNX/latent exports, plus `CHECKPOINTS.md` recording their origin and hashes. |
-| [MotionViewer_Unity/](MotionViewer_Unity/) | The Unity app that runs the decoders in real time (Unity 6000.3.10f1, Inference Engine / Sentis). |
-| [evidence/](evidence/) | Measurement files cited by the thesis (runtime logs, PCA-adequacy CSV). |
+## What it does
 
-## Quick start
+- **Animates with a neural network:** the network predicts how the whole surface of the character moves, all 7,825 points of it. Games normally calculate this from the character's bones.
+- **Blends movements live:** you mix walking, jumping, turning and looking over the shoulder with sliders.
+- **Runs up to three characters at once**, each with its own mix.
 
-To train, evaluate, or export the model, see
-[MotionSynthesis_Python/README.md](MotionSynthesis_Python/README.md).
+## Results
 
-To run the real-time app, open `MotionViewer_Unity/` in Unity 6000.3.10f1 and play
-`Assets/Scenes/MainScene.unity`. The full steps are in
-[MotionSynthesis_Python/DEPLOY_INSTRUCTIONS.md](MotionSynthesis_Python/DEPLOY_INSTRUCTIONS.md).
+| What | Result |
+|---|---|
+| Time to create a movement | 3 to 17 ms |
+| Playback with three characters | Far above 60 frames per second |
+| Average error of the model that blends all four movements | 1.38% of the motion |
+| Size of the network | About 3.4 million parameters |
 
-## Scope
+Speed was measured on an NVIDIA RTX 3060 Ti. The network was trained and tested on one character with four movements, so the error shows how well it reproduces those movements, not new ones. The raw measurements are in [evidence/](evidence/).
 
-This branch contains the deployed model only. The earlier architecture
-comparison (the exploratory variants and their evaluation) is not reproduced
-here; it stays on the `refactor` branch and in the project history.
+## How it works
+
+![The training steps in Python, and the steps that run live in Unity](images/pipeline.png)
+
+1. **Training (Python, PyTorch):** the network learns to turn the movement of the bones into the movement of the surface.
+2. **Export (ONNX):** only the small part that draws the movement is exported, together with a compact description of each frame.
+3. **Live app (Unity, C#):** Unity runs that part on the graphics card. To blend two movements, it mixes their descriptions and draws the result.
+
+<details>
+<summary>Technical details of the model</summary>
+
+The model is called `lstm_attn_pca` after its main parts:
+
+- A bone encoder and a first-pose encoder feed frame-level cross-attention.
+- A decoder predicts the change from a rest pose in a PCA subspace with 64 directions.
+- FiLM conditioning lets one model cover all four movements (the "Categories" model).
+- Movements are blended with spherical linear interpolation (SLERP) of their latent vectors.
+
+</details>
+
+## Run it
+
+Open `MotionViewer_Unity/` in Unity 6000.3.10f1 and play `Assets/Scenes/MainScene.unity`. The trained model is included.
+
+To train or export the model yourself, see the [Python README](MotionSynthesis_Python/README.md) and the [full instructions](MotionSynthesis_Python/DEPLOY_INSTRUCTIONS.md).
+
+## What's in this repository
+
+| Folder | What it is |
+|---|---|
+| [MotionViewer_Unity/](MotionViewer_Unity/) | The Unity app |
+| [MotionSynthesis_Python/](MotionSynthesis_Python/) | Training, evaluation and export |
+| [MotionSynthesis_Python/lstm_attn_pca_model/](MotionSynthesis_Python/lstm_attn_pca_model/) | The trained models, with their [origin and checksums](MotionSynthesis_Python/lstm_attn_pca_model/CHECKPOINTS.md) |
+| [evidence/](evidence/) | The measurements behind the results |
+
+This repository has the final model only. The thesis also compares it with earlier designs, which aren't included here.
+
+## Credits
+
+The Paladin character and its animations are from [Adobe Mixamo](https://www.mixamo.com).
