@@ -2,7 +2,7 @@
 
 A neural network that animates 3D characters live in Unity and blends their movements, for example from a walk into a jump.
 
-This is my master's thesis in Computer Science and Engineering at the University of Ioannina (2026), supervised by Professor Ioannis Fudos and graded 10/10.
+This is my master's thesis at the [Department of Computer Science and Engineering](https://www.cse.uoi.gr/?lang=en), University of Ioannina (2026), supervised by Professor Ioannis Fudos and graded 10/10.
 
 <img alt="Three armoured characters walking, jumping and turning in the Unity app, next to the sliders that mix their movements" src="images/demo.webp" width="100%">
 
