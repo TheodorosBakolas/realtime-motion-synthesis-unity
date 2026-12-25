@@ -1,21 +1,18 @@
-"""Export the lstm_attn_pca decoders to ONNX + Unity per-frame latent .bytes, with
-end-to-end parity checks against the full PyTorch model.
+"""Export the decoders to ONNX and the encoded clips to .bytes files, for Unity.
 
-For each decoder the exported ONNX must match the full model to < 1e-3 max abs
-vertex error, or the file is not written.
+An exported decoder must match the full PyTorch model to < 1e-3 max abs vertex error,
+or the file is not written.
 
   * The model uses frame-level attention, so the latent is genuinely per-frame. The
     "expanded" .bytes hold that true per-frame attention output.
-  * The model uses a PCA decoder (K=64) + FiLM Categories conditioning. The ONNX
-    wrappers bake the PCA reconstruction and the delta + rest-pose step into the
-    graph, matching models/motion_model.py::forward.
+  * The PCA reconstruction and the delta + rest-pose step are part of the ONNX file,
+    matching models/motion_model.py::forward.
 
-Outputs go to lstm_attn_pca_model/onnx/ and lstm_attn_pca_model/latents/ (beside the checkpoints).
-The same artifacts are baked into MotionViewer_Unity/Assets/ for the runtime.
+Outputs go to lstm_attn_pca_model/onnx/ and lstm_attn_pca_model/latents/ (beside the
+checkpoints). The Unity project has a copy of them in MotionViewer_Unity/Assets/.
 
-Run:  conda run -n motion --no-capture-output python export/export_unity.py
+Run:  python export/export_unity.py
 """
-import os
 import struct
 import sys
 from pathlib import Path
@@ -23,177 +20,104 @@ from pathlib import Path
 import numpy as np
 import torch
 
-SRC = Path(__file__).resolve().parent.parent          # MotionSynthesis_Python/
-CKPT_DIR = SRC / "lstm_attn_pca_model" / "checkpoints"
-OUT_ONNX = SRC / "lstm_attn_pca_model" / "onnx"
-OUT_LAT = SRC / "lstm_attn_pca_model" / "latents"
-DATA_DIR = SRC / "npy_files" / "Paladin"
+ROOT = Path(__file__).resolve().parent.parent  # MotionSynthesis_Python/
+sys.path.insert(0, str(ROOT))
 
-sys.path.insert(0, str(SRC))
-
-from data.loading import load_animations_from_folders          # noqa: E402
-from models import load_checkpoint                            # noqa: E402
-from export.onnx_wrappers import (                             # noqa: E402
-    DecoderWithRestPose,
-    CategoriesDecoderWithRestPose,
-)
-
-ACTIONS = ["Walk", "Jump", "Turn", "LookOverShoulder"]
-# One-hot category vectors used at training/eval.
-CATEGORY_VECTORS = {
-    "Walk":             [0.0, 0.0, 0.0, 1.0],
-    "Jump":             [0.0, 0.0, 1.0, 0.0],
-    "Turn":             [0.0, 1.0, 0.0, 0.0],
-    "LookOverShoulder": [1.0, 0.0, 0.0, 0.0],
-}
+from data.actions import ACTIONS, CATEGORY_VECTORS  # noqa: E402
+from data.loading import load_animations_from_folders  # noqa: E402
+from export.onnx_wrappers import DecoderWithRestPose  # noqa: E402
+from models import load_checkpoint  # noqa: E402
 
 PARITY_TOL = 1e-3
 
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-
-def save_bytes(arr, path):
+def save_bytes(array, path):
     """Write float32 array as [ndim i32][dims i32...][data f32 LE] (Unity format)."""
-    arr = np.ascontiguousarray(arr, dtype="<f4")
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "wb") as f:
-        f.write(struct.pack("<i", arr.ndim))
-        for dim in arr.shape:
-            f.write(struct.pack("<i", int(dim)))
-        f.write(arr.tobytes())
+    array = np.ascontiguousarray(array, dtype="<f4")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(struct.pack(f"<{1 + array.ndim}i", array.ndim, *array.shape) + array.tobytes())
 
 
-def onnx_runtime_check(onnx_path, feeds, torch_out):
-    """Load with onnxruntime and compare to the torch wrapper output."""
+def write_onnx(decoder, inputs, path):
+    """Save the decoder as an ONNX file. ``inputs`` is a dict with one example of each input."""
+    axes = {
+        "latent_input": {0: "batch", 1: "seq_len"},
+        "category_input": {0: "batch"},
+        "mesh_vertices": {0: "batch", 1: "seq_len"},
+    }
+    names = [*inputs, "mesh_vertices"]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # opset 13 + dynamo=False is pinned because that is what Unity Sentis imports
+    # cleanly here; newer opsets tripped the importer, so avoid bumping it.
+    torch.onnx.export(
+        decoder, tuple(inputs.values()), str(path), opset_version=13, dynamo=False,
+        input_names=names[:-1], output_names=names[-1:],
+        dynamic_axes={name: axes[name] for name in names},
+    )
+
+
+def run_onnx(path, inputs):
+    """What the exported file gives for the same inputs, or None without onnxruntime."""
     try:
-        import onnxruntime as ort
+        import onnxruntime
     except ImportError:
         print("    [onnxruntime not installed - skipped ORT cross-check]")
         return None
-    sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
-    ort_out = sess.run(["mesh_vertices"], feeds)[0]
-    return float(np.max(np.abs(ort_out - torch_out.cpu().numpy())))
+    session = onnxruntime.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    feeds = {name: value.cpu().numpy() for name, value in inputs.items()}
+    return torch.from_numpy(session.run(["mesh_vertices"], feeds)[0])
 
 
-def extract_latent(model, bone, first):
-    """True per-frame attention latent (1, T, 2H)."""
-    T = bone.shape[1]
-    enc_out, _ = model.encoder(bone)
-    fp = model.encoder_firstPose(first).unsqueeze(1).expand(-1, T, -1)
-    return model.attention(enc_out, fp)
+def export_model(name, clips, model_dir, device):
+    """Export one model and its clips. Returns whether each clip matches the full model."""
+    model = load_checkpoint(str(model_dir / "checkpoints" / f"best_model_{name}.pth"), device).eval()
+    decoder = DecoderWithRestPose(model.decoder).eval()
+    onnx_path = model_dir / "onnx" / f"decoder_{name}.onnx"
+    results = []
+    for clip in clips:
+        bones, first_pose = clip.model_input(device)
+        clip_name, category = clip.action_name, None
+        if name == "Categories":
+            clip_name = f"Categories_{clip.action_name}"
+            category = torch.tensor([CATEGORY_VECTORS[clip.action_name]], device=device)
 
-
-print("device:", device)
-print("loading Paladin animations...")
-all_anims = load_animations_from_folders(str(DATA_DIR), device)
-
-results = []
-
-
-def build_inputs(action):
-    anim = all_anims[action][0]
-    bone = anim.bones_matrices.float().to(device).unsqueeze(0)   # (1, T, 1600)
-    first = anim.rest_pose.float().to(device).unsqueeze(0)       # (1, D)
-    return anim, bone, first
-
-
-def export_per_action(action):
-    ckpt = CKPT_DIR / f"best_model_{action}.pth"
-    model = load_checkpoint(str(ckpt), device)
-    model.eval()
-    _, bone, first = build_inputs(action)
-
-    with torch.no_grad():
-        full = model(bone, first)                       # (1, T, D) absolute
-        latent = extract_latent(model, bone, first)     # (1, T, 2H) per-frame
-        wrapper = DecoderWithRestPose(model.decoder).to(device).eval()
-        onnx_out = wrapper(latent)                       # (1, T, D)
-
-    max_diff = (full - onnx_out).abs().max().item()
-    status = "OK" if max_diff < PARITY_TOL else "*** FAIL ***"
-    print(f"  [{action:16s}] torch-parity max|delta|={max_diff:.2e} {status}")
-    if max_diff >= PARITY_TOL:
-        results.append((action, max_diff, None, False))
-        return
-
-    os.makedirs(OUT_ONNX, exist_ok=True)
-    onnx_path = OUT_ONNX / f"decoder_{action}.onnx"
-    # NOTE: opset 13 + dynamo=False is pinned because that is what Unity Sentis
-    # imports cleanly here; newer opsets tripped the importer, so avoid bumping it.
-    torch.onnx.export(
-        wrapper, (latent,), str(onnx_path), opset_version=13, dynamo=False,
-        input_names=["latent_input"], output_names=["mesh_vertices"],
-        dynamic_axes={"latent_input": {0: "batch", 1: "seq_len"},
-                      "mesh_vertices": {0: "batch", 1: "seq_len"}},
-    )
-    ort_diff = onnx_runtime_check(
-        onnx_path, {"latent_input": latent.cpu().numpy()}, onnx_out)
-    if ort_diff is not None:
-        print(f"      ORT cross-check max|delta|={ort_diff:.2e}")
-
-    lat = latent[0].cpu().numpy()                       # (T, 2H)
-    save_bytes(lat[np.newaxis], OUT_LAT / f"{action}_expanded.bytes")
-    results.append((action, max_diff, ort_diff, True))
-
-
-def export_categories():
-    ckpt = CKPT_DIR / "best_model_Categories.pth"
-    model = load_checkpoint(str(ckpt), device)
-    model.eval()
-
-    wrapper = CategoriesDecoderWithRestPose(model.decoder).to(device).eval()
-
-    onnx_path = OUT_ONNX / "decoder_Categories.onnx"
-    exported = False
-    for action in ACTIONS:
-        _, bone, first = build_inputs(action)
-        cat = torch.tensor(CATEGORY_VECTORS[action], device=device).unsqueeze(0)  # (1, 4)
         with torch.no_grad():
-            full = model(bone, first, cat)
-            latent = extract_latent(model, bone, first)
-            onnx_out = wrapper(latent, cat)
-        max_diff = (full - onnx_out).abs().max().item()
-        ok = max_diff < PARITY_TOL
-        print(f"  [Categories/{action:16s}] torch-parity max|delta|={max_diff:.2e} "
-              f"{'OK' if ok else '*** FAIL ***'}")
-
-        if ok and not exported:
-            os.makedirs(OUT_ONNX, exist_ok=True)
-            torch.onnx.export(
-                wrapper, (latent, cat), str(onnx_path), opset_version=13, dynamo=False,
-                input_names=["latent_input", "category_input"],
-                output_names=["mesh_vertices"],
-                dynamic_axes={"latent_input": {0: "batch", 1: "seq_len"},
-                              "category_input": {0: "batch"},
-                              "mesh_vertices": {0: "batch", 1: "seq_len"}},
-            )
-            exported = True
-        if ok:
-            ort_diff = onnx_runtime_check(
-                onnx_path,
-                {"latent_input": latent.cpu().numpy(), "category_input": cat.cpu().numpy()},
-                onnx_out)
-            if ort_diff is not None:
-                print(f"      ORT cross-check max|delta|={ort_diff:.2e}")
-            lat = latent[0].cpu().numpy()
-            save_bytes(lat[np.newaxis], OUT_LAT / f"Categories_{action}_expanded.bytes")
-        results.append((f"Categories/{action}", max_diff, None, ok))
+            inputs = {"latent_input": model.encode(bones, first_pose)}
+            if category is not None:
+                inputs["category_input"] = category
+            vertices = decoder(*inputs.values())
+            difference = (model(bones, first_pose, category) - vertices).abs().max().item()
+        matches = difference < PARITY_TOL
+        print(f"  [{clip_name:27s}] torch-parity max|delta|={difference:.2e} "
+              f"{'OK' if matches else '*** FAIL ***'}")
+        if matches:
+            if not any(results):  # one file does for every clip
+                write_onnx(decoder, inputs, onnx_path)
+            exported = run_onnx(onnx_path, inputs)
+            if exported is not None:
+                difference = (exported - vertices.cpu()).abs().max().item()
+                print(f"      ORT cross-check max|delta|={difference:.2e}")
+            save_bytes(inputs["latent_input"].cpu().numpy(),
+                       model_dir / "latents" / f"{clip_name}_expanded.bytes")
+        results.append(matches)
+    return results
 
 
-print("\n=== per-action decoders ===")
-for a in ACTIONS:
-    export_per_action(a)
+def main(model_dir=ROOT / "lstm_attn_pca_model", data_dir=ROOT / "npy_files" / "Paladin"):
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print("device:", device)
+    animations = load_animations_from_folders(str(data_dir), device)
+    clips = [animations[action][0] for action in ACTIONS]
 
-print("\n=== categories decoder ===")
-export_categories()
+    results = []
+    for clip in clips:
+        results += export_model(clip.action_name, [clip], model_dir, device)
+    results += export_model("Categories", clips, model_dir, device)
 
-print("\n" + "=" * 60)
-n_ok = sum(1 for r in results if r[3])
-print(f"PARITY SUMMARY: {n_ok}/{len(results)} passed (tol {PARITY_TOL})")
-for name, md, ortd, ok in results:
-    print(f"  {'PASS' if ok else 'FAIL'}  {name:26s} torch|delta|={md:.2e}"
-          + (f"  ort|delta|={ortd:.2e}" if ortd is not None else ""))
-print(f"\nONNX  -> {OUT_ONNX}")
-print(f"latents/rest -> {OUT_LAT}")
-if n_ok < len(results):
-    sys.exit(1)
+    print(f"\n{sum(results)}/{len(results)} match the full model (tol {PARITY_TOL})")
+    print(f"Files are in {model_dir / 'onnx'} and {model_dir / 'latents'}")
+    return 0 if all(results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

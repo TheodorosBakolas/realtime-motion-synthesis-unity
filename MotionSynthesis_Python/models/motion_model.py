@@ -60,19 +60,21 @@ class MotionSynthesisModel(nn.Module):
     def forward(self, input_bone, first_frame_pose, category_vector=None):
         """input_bone (B,T,input_size), first_frame_pose (B,output_size),
         optional category_vector (B,C) -> absolute vertices (B,T,output_size)."""
-        seq_len = input_bone.size(1)
-
-        encoder_output, _ = self.encoder(input_bone)                    # (B, T, H)
-        first_pose = self.encoder_firstPose(first_frame_pose)           # (B, H)
-        first_pose = first_pose.unsqueeze(1).expand(-1, seq_len, -1)    # (B, T, H)
-        context = self.attention(encoder_output, first_pose)           # (B, T, 2H)
-        delta = self.decoder(context, category=category_vector)        # (B, T, D)
+        latent = self.encode(input_bone, first_frame_pose)             # (B, T, 2H)
+        delta = self.decoder(latent, category=category_vector)         # (B, T, D)
 
         rest = self.decoder.rest_pose.unsqueeze(0).unsqueeze(0)         # (1, 1, D)
         return rest + delta
 
-    def set_evaluation_mode(self):
-        self.eval()
+    def encode(self, input_bone, first_frame_pose):
+        """The numbers the decoder works on: one row per frame, (B, T, 2H).
+
+        Blending mixes them, and Unity gets them ready-made.
+        """
+        encoder_output, _ = self.encoder(input_bone)                              # (B, T, H)
+        first_pose = self.encoder_firstPose(first_frame_pose)                     # (B, H)
+        first_pose = first_pose.unsqueeze(1).expand(-1, input_bone.size(1), -1)   # (B, T, H)
+        return self.attention(encoder_output, first_pose)
 
     def count_parameters(self):
         return sum(p.numel() for p in self.parameters() if p.requires_grad)

@@ -2,7 +2,6 @@
 character:
   name: "Paladin"
   data_path: "npy_files/Paladin"           # relative to MotionSynthesis_Python
-  obj_path: "obj_files"                     # directory containing {name}_rest.obj files
   # num_bones and num_vertices are auto-detected from data when omitted.
   # Uncomment to override:
   # num_bones: 67
@@ -35,14 +34,13 @@ architecture:
 
   decoder:
     fc_hidden: 128
-    pca_components: 64
+    # The number of PCA components comes from the files in pca_basis/.
 
   conditioning:
     category_size: 4                        # one-hot size for the Categories model
 
 # --- Training ---
 training:
-  mode: "per_action"                        # "per_action" | "categories"
 
   seed: 42                                  # starting weights, clip order, dropout and bone noise
   geometry_in_gradient: true
@@ -50,7 +48,6 @@ training:
   use_scheduler: true
 
   phase1:
-    enabled: true
     max_epochs: 3000
     lr: 1.0e-3
     weight_decay: 1.0e-4
@@ -78,7 +75,7 @@ training:
     curv_weight: 0.01
     edge_weight: 0.02
     geom_ramp_epochs: 300
-    fs_eval_interval: 5                     # full-sequence eval every N epochs
+    fs_eval_interval: 5                     # the scheduler looks at every Nth epoch
     distper_tolerance: 1.5                  # safety-net: revert if DistPer degrades by more than this %
 
   augmentation:
@@ -89,10 +86,7 @@ training:
   gpu:
     amp: true                               # automatic mixed precision
     torch_compile: true
-    batch_size: 8                           # per-action DataLoader batch size
-    categories_batch_size: 4                # categories DataLoader batch size
-    pin_memory: true
-    num_workers: 2
+    tf32: false                             # faster but less exact matrix products
     grad_clip_max_norm: 50.0
 
 # --- Per-action overrides ---

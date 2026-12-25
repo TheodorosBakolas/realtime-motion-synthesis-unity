@@ -2,9 +2,7 @@
 
 All functions are standalone and operate on tensors directly.
 """
-import numpy as np
 import torch
-from collections import Counter
 
 
 # Laplacian construction
@@ -14,54 +12,15 @@ def build_laplacian_matrix(num_vertices, faces):
 
     ``faces`` is (F, 3) triangle indices; edges are taken from the triangle sides.
     """
-    I_idx, J_idx = [], []
-    for tri in faces:
-        for i in range(3):
-            vi = int(tri[i])
-            vj = int(tri[(i + 1) % 3])
-            I_idx.extend([vi, vj])
-            J_idx.extend([vj, vi])
-
-    I_t = torch.tensor(I_idx, dtype=torch.long)
-    J_t = torch.tensor(J_idx, dtype=torch.long)
-    V_t = torch.ones_like(I_t, dtype=torch.float32)
-
+    faces = torch.as_tensor(faces, dtype=torch.long)
+    start, end = faces.flatten(), faces[:, [1, 2, 0]].flatten()
+    both_ways = torch.stack([torch.cat([start, end]), torch.cat([end, start])])
+    # An edge shared by two triangles counts twice.
     A = torch.sparse_coo_tensor(
-        torch.stack([I_t, J_t]), V_t, (num_vertices, num_vertices),
-    )
-    D = torch.sparse.sum(A, dim=1).to_dense()
+        both_ways, torch.ones(both_ways.shape[1]), (num_vertices, num_vertices)).to_dense()
     # +1e-6 so that an isolated vertex (degree 0) does not divide by zero here.
-    D_inv = torch.diag(1.0 / (D + 1e-6))
-    L = torch.eye(num_vertices) - D_inv @ A.to_dense()
-    return L
-
-
-def build_sparse_laplacian_matrix(num_vertices, faces):
-    """Unnormalized sparse Laplacian L = D - A, shape (V, V).
-
-    ``faces`` is (F, 3) as in :func:`build_laplacian_matrix`.
-    """
-    I_idx, J_idx, V_vals = [], [], []
-    for tri in faces:
-        for i in range(3):
-            vi = int(tri[i])
-            vj = int(tri[(i + 1) % 3])
-            I_idx.append(vi); J_idx.append(vj); V_vals.append(1.0)
-            I_idx.append(vj); J_idx.append(vi); V_vals.append(1.0)
-
-    I_t = torch.tensor(I_idx, dtype=torch.long)
-    J_t = torch.tensor(J_idx, dtype=torch.long)
-    V_t = torch.tensor(V_vals, dtype=torch.float32)
-
-    A = torch.sparse_coo_tensor(
-        torch.stack([I_t, J_t]), V_t, (num_vertices, num_vertices),
-    )
-    deg = torch.sparse.sum(A, dim=1).to_dense()
-    D_index = torch.arange(num_vertices, dtype=torch.long)
-    D = torch.sparse_coo_tensor(
-        torch.stack([D_index, D_index]), deg, (num_vertices, num_vertices),
-    )
-    return (D - A).coalesce()
+    D_inv = 1.0 / (A.sum(dim=1, keepdim=True) + 1e-6)
+    return torch.eye(num_vertices) - D_inv * A
 
 
 # Volume loss
@@ -170,25 +129,3 @@ def compute_edge_length_loss_sequence(predicted_seq, edges, rest_edge_lengths,
         - torch.log(rest_edge_lengths + 1e-8).unsqueeze(0)
     )
     return log_ratio.abs().mean()
-
-
-# Surface extraction (from tetrahedra - used for Laplacian construction)
-
-def extract_surface_faces(simplices):
-    """Surface triangles (M, 3) of a tetrahedralisation, given tets (N, 4).
-
-    A triangle is on the surface when exactly one tetrahedron owns it, so we keep
-    the faces with count == 1 (interior faces are shared by two tets).
-    """
-    faces = []
-    for tet in simplices:
-        a, b, c, d = tet
-        faces += [
-            tuple(sorted((a, b, c))),
-            tuple(sorted((a, b, d))),
-            tuple(sorted((a, c, d))),
-            tuple(sorted((b, c, d))),
-        ]
-    face_count = Counter(faces)
-    surface_faces = [f for f, count in face_count.items() if count == 1]
-    return np.array(surface_faces)

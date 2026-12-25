@@ -30,6 +30,9 @@ MotionSynthesis_Python/plots/
 MotionSynthesis_Python/losses/
 MotionSynthesis_Python/training_history/
 MotionSynthesis_Python/trained_models/
+MotionSynthesis_Python/npy_files/Paladin/Categories.npy
+MotionSynthesis_Python/training_history.jsonl
+MotionSynthesis_Python/train_*.log
 
 # Compiled Unity standalone build (regenerable from the Unity project)
 UnityBuilds/

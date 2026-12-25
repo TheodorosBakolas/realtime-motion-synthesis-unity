@@ -1,13 +1,14 @@
 """Data augmentation: speed variants (SLERP) and bone noise injection.
 """
+import copy
+
 import torch
 import torch.nn.functional as F
-import numpy as np
 
-MAX_BONES = 100
+from data.datasets import MAX_BONES
 
 
-def inject_bone_noise(bone_matrices, sigma=0.01, num_bones=100):
+def inject_bone_noise(bone_matrices, sigma=0.01, num_bones=MAX_BONES):
     """Jitter bone rotations by Gaussian noise, then re-orthogonalise via SVD.
 
     bone_matrices is (B, T, num_bones*16) flattened 4x4 transforms; sigma is the
@@ -185,63 +186,20 @@ def _resample_bones_slerp(bones, new_len):
 
 # Public augmentation API
 
-def augment_speed_variants(animations, speed_factors=(0.8, 1.2)):
-    """Create speed-augmented copies of Animation objects via SLERP resampling.
+def augment_speed_variants(clips, speed_factors=(0.8, 1.2)):
+    """The clips themselves, followed by a copy of each one per speed factor.
 
-    Parameters
-    ----------
-    animations : list[Animation]
-    speed_factors : tuple of floats
-
-    Returns
-    -------
-    list[Animation] - originals + augmented variants
+    A factor changes the number of frames, so 1.2 gives a slower and longer clip.
     """
-    from data.datasets import Animation
-    augmented = list(animations)
-    for anim in animations:
-        T = anim.bones_matrices.shape[0]
+    augmented = list(clips)
+    for clip in clips:
+        num_frames = clip.bones_matrices.shape[0]
         for factor in speed_factors:
-            new_len = max(2, int(round(T * factor)))
-            if new_len == T:
+            new_len = max(2, int(round(num_frames * factor)))
+            if new_len == num_frames:
                 continue
-            new_bones = _resample_bones_slerp(anim.bones_matrices, new_len)
-            new_mesh = _resample_tensor(anim.mesh_data, new_len)
-            augmented.append(Animation(
-                new_bones, new_mesh, anim.Avg_mesh,
-                character_name=anim.character_name,
-                action_name=anim.action_name,
-                rest_pose=anim.rest_pose,
-            ))
-    return augmented
-
-
-def augment_speed_variants_category(animations, speed_factors=(0.8, 1.2)):
-    """Create speed-augmented copies of AnimationCategory objects.
-
-    Parameters
-    ----------
-    animations : list[AnimationCategory]
-    speed_factors : tuple of floats
-
-    Returns
-    -------
-    list[AnimationCategory] - originals + augmented variants
-    """
-    from data.datasets import AnimationCategory
-    augmented = list(animations)
-    for anim in animations:
-        T = anim.bones_matrices.shape[0]
-        for factor in speed_factors:
-            new_len = max(2, int(round(T * factor)))
-            if new_len == T:
-                continue
-            new_bones = _resample_bones_slerp(anim.bones_matrices, new_len)
-            new_mesh = _resample_tensor(anim.mesh_data, new_len)
-            augmented.append(AnimationCategory(
-                new_bones, new_mesh, anim.Avg_mesh, anim.category_vector,
-                character_name=anim.character_name,
-                action_name=anim.action_name,
-                rest_pose=anim.rest_pose,
-            ))
+            variant = copy.copy(clip)
+            variant.bones_matrices = _resample_bones_slerp(clip.bones_matrices, new_len)
+            variant.mesh_data = _resample_tensor(clip.mesh_data, new_len)
+            augmented.append(variant)
     return augmented

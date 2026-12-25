@@ -33,6 +33,7 @@ pip install -r requirements.txt
 | `lstm_attn_pca_model/` | Deployed checkpoints (`checkpoints/`), their `onnx/` and `latents/`, and `CHECKPOINTS.md`. |
 | `npy_files/Paladin/` | Ground-truth animation data (4 actions). |
 | `pca_basis/` | Stored PCA bases used by the decoder. |
+| `tests/` | Tests for every part, on a tiny made-up character, and for the deployed models. |
 | `scripts/` | `verify_onnx.py` and `verify_checkpoint_provenance.py`. |
 | `compute_pca_adequacy.py` | PCA-reconstruction adequacy (writes to `../evidence/`). |
 | `blender scripts/` | Offline Blender tools that generated the training data (see below). |
@@ -97,6 +98,6 @@ names.
 
 ```bash
 python scripts/verify_onnx.py          # exported ONNX vs PyTorch
-python test_integration.py             # smoke test
+python -m unittest                     # all tests, about 20 seconds
 python compute_pca_adequacy.py         # PCA adequacy, writes ../evidence/
 ```

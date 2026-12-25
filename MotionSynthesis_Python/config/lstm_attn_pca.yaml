@@ -9,7 +9,7 @@ architecture:
   first_pose_encoder: {}
   decoder:
     fc_hidden: 128
-    pca_components: 64
+    # The number of PCA components comes from the files in pca_basis/.
   conditioning:
     category_size: 4
 
@@ -56,10 +56,6 @@ training:
   gpu:
     amp: true
     torch_compile: true
-    batch_size: 8
-    categories_batch_size: 4
-    pin_memory: true
-    num_workers: 2
     grad_clip_max_norm: 50.0
 
 per_action:
@@ -90,8 +86,6 @@ per_action:
       max_epochs: 7000
       patience: 700
   Categories:
-    conditioning:
-      type: "film"
     category_size: 4
     phase1:
       max_epochs: 7000

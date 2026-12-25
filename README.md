@@ -65,6 +65,17 @@ To train or export the model yourself, see the [Python README](MotionSynthesis_P
 
 This repository has the final model only. The thesis also compares it with earlier designs, which aren't included here.
 
+### Where to start reading
+
+| File | What it does |
+|---|---|
+| [motion_model.py](MotionSynthesis_Python/models/motion_model.py) | The network: it connects the encoders, the attention and the decoder |
+| [decoder.py](MotionSynthesis_Python/models/decoder.py) | Predicts the movement of all 7,825 points from a short list of numbers |
+| [trainer.py](MotionSynthesis_Python/training/trainer.py) | Trains the network in two phases and keeps the best version |
+| [export_unity.py](MotionSynthesis_Python/export/export_unity.py) | Exports the network for Unity, and saves the file only if it matches the original |
+| [DecoderInference.cs](MotionViewer_Unity/Assets/Scripts/DecoderInference.cs) | Runs the network inside Unity |
+| [MotionBlender.cs](MotionViewer_Unity/Assets/Scripts/MotionBlender.cs) | Mixes movements of different lengths without stretching them |
+
 ## Credits
 
 The Paladin character and its animations are from [Adobe Mixamo](https://www.mixamo.com).

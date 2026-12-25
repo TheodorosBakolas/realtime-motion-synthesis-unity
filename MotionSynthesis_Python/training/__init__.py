@@ -7,8 +7,6 @@ from training.losses import (
     mesh_volume_from_faces_torch,
 )
 from training.metrics import (
-    DistPer,
-    DistPerFast,
     DistancePercentageGlobal,
     DistancePercentagePerFrameMean,
 )
@@ -19,8 +17,6 @@ __all__ = [
     "build_edges_from_faces",
     "compute_rest_edge_lengths",
     "mesh_volume_from_faces_torch",
-    "DistPer",
-    "DistPerFast",
     "DistancePercentageGlobal",
     "DistancePercentagePerFrameMean",
 ]

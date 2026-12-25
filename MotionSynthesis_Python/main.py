@@ -16,47 +16,30 @@ Unity export (ONNX + latent .bytes) is handled by export/export_unity.py.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import copy
 import datetime
 import os
 import random
 import sys
-import time
+import traceback
 
 import numpy as np
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-# Local packages
-from config_loader import flatten_for_trainer, load_config, VERSION_PRESETS
-
-# Valid --version choices, derived from the registered presets so that new presets
-# (e.g. the *_fullseq variants) are accepted automatically and the CLI can
-# never drift from config_loader.VERSION_PRESETS.
-_VERSION_CHOICES = sorted(VERSION_PRESETS)
-from data.datasets import (
-    Animation,
-    AnimationCategory,
-    CustomDataset,
-)
-from data.loading import (
-    AvgMeshVerticesCalculation,
-    get_geometry_data_for_animation,
-    load_animations_from_folders,
-)
+from config_loader import VERSION_PRESETS, flatten_for_trainer, load_config
+from data.actions import ACTIONS, CATEGORY_VECTORS
+from data.datasets import CustomDataset
+from data.loading import get_geometry_data_for_animation, load_animations_from_folders
 from models import MotionSynthesisModel, load_checkpoint
-from training.augmentation import augment_speed_variants, augment_speed_variants_category
-from training.trainer import train_evaluate
+from training.augmentation import augment_speed_variants
+from training.epochs import LossWeights, evaluate_epoch
+from training.trainer import Trainer
 
 # Configuration
 BASE_NPY_PATH = "npy_files/Paladin"
-ALL_ACTIONS = ["Walk", "Jump", "Turn", "LookOverShoulder"]
-CATEGORY_VECTORS = {
-    "Walk":             [0.0, 0.0, 0.0, 1.0],
-    "Jump":             [0.0, 0.0, 1.0, 0.0],
-    "Turn":             [0.0, 1.0, 0.0, 0.0],
-    "LookOverShoulder": [1.0, 0.0, 0.0, 0.0],
-}
 # Deployed checkpoints (read-only): evaluate / export / synthesis load from here.
 SUBMITTED_CHECKPOINTS_DIR = "lstm_attn_pca_model/checkpoints"
 # `train` writes new checkpoints here to avoid overwriting the deployed ones.
@@ -65,31 +48,39 @@ TRAINED_MODELS_DIR = "trained_models"
 
 # Helpers
 
-def _setup_logging(label: str | None):
-    """Tee stdout/stderr to a log file."""
-    if not label:
-        return
-    log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            f"train_{label}.log")
-    log_fh = open(log_path, "a", encoding="utf-8")
+class _Tee:
+    """Writes to several files at once. In everything else it acts like the first one."""
 
-    class _Tee:
-        def __init__(self, *streams):
-            self.streams = streams
-        def write(self, data):
-            for s in self.streams:
-                s.write(data)
-                s.flush()
-        def flush(self):
-            for s in self.streams:
-                s.flush()
+    def __init__(self, *files):
+        self.files = files
 
-    sys.stdout = _Tee(sys.__stdout__, log_fh)
-    sys.stderr = _Tee(sys.__stderr__, log_fh)
-    print(f"\n{'='*70}")
-    print(f"  New run: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print(f"{'='*70}")
-    print(f"Logging to {log_path}")
+    def __getattr__(self, name):
+        # torch.compile, for example, asks whether the output is a terminal.
+        return getattr(self.files[0], name)
+
+    def write(self, text):
+        for file in self.files:
+            file.write(text)
+            file.flush()
+
+    def flush(self):
+        for file in self.files:
+            file.flush()
+
+
+@contextlib.contextmanager
+def _log_to(path):
+    """Everything printed inside also goes to the log file, with the error if there is one."""
+    with open(path, "a", encoding="utf-8") as log, \
+            contextlib.redirect_stdout(_Tee(sys.stdout, log)), \
+            contextlib.redirect_stderr(_Tee(sys.stderr, log)):
+        print(f"\n{'='*70}\n  New run: {datetime.datetime.now():%Y-%m-%d %H:%M:%S}\n{'='*70}")
+        print(f"Logging to {path}")
+        try:
+            yield
+        except BaseException:
+            traceback.print_exc(file=log)
+            raise
 
 
 def _print_device_info(device):
@@ -101,116 +92,89 @@ def _print_device_info(device):
         print(f"GPU: {torch.cuda.get_device_name(0)}")
 
 
-def _configured_actions(config):
-    actions = config.get("actions", [])
-    names = [entry["name"] for entry in actions if "name" in entry]
-    return names or list(ALL_ACTIONS)
-
-
-def _category_vectors_from_config(config):
-    actions = config.get("actions", [])
-    if not actions:
-        return dict(CATEGORY_VECTORS)
-    vector_size = max(entry.get("category_index", idx) for idx, entry in enumerate(actions)) + 1
+def _category_vectors(actions):
+    """Category vector of each action listed in the config file."""
+    size = 1 + max(action["category_index"] for action in actions)
     vectors = {}
-    for idx, entry in enumerate(actions):
-        name = entry["name"]
-        category_index = entry.get("category_index", idx)
-        vector = [0.0] * vector_size
-        vector[category_index] = 1.0
-        vectors[name] = vector
+    for action in actions:
+        vector = [0.0] * size
+        vector[action["category_index"]] = 1.0
+        vectors[action["name"]] = vector
     return vectors
 
 
-def _dataloader_kwargs(config, device, *, shuffle):
-    # The datasets pre-load some tensors onto `device` (e.g. the average mesh is
-    # moved to CUDA during loading). When `device` is CUDA this makes both
-    # pin_memory and multiprocessing workers invalid:
-    #   - pin_memory can only pin CPU tensors ("cannot pin torch.cuda.FloatTensor"),
-    #   - num_workers>0 would share CUDA tensors across processes (unsafe / warns
-    #     "Producer process ... shared CUDA tensors").
-    # Pinning/prefetch also give no benefit when data already lives on the GPU,
-    # so force single-process, no-pin on CUDA and honor config only on CPU.
-    on_cuda = getattr(device, "type", str(device)) == "cuda"
-    if on_cuda:
-        return {"shuffle": shuffle, "pin_memory": False, "num_workers": 0}
-    return {
-        "shuffle": shuffle,
-        "pin_memory": bool(config.get("pin_memory", False)),
-        "num_workers": int(config.get("num_workers", 0) or 0),
-    }
+def _loader(clips, shuffle=False):
+    """Gives one clip at a time, because clips have different lengths."""
+    return DataLoader(CustomDataset(clips), batch_size=1, shuffle=shuffle)
 
 
-def _load_pca_basis(action_name, pca_basis_dir="pca_basis"):
-    """Load PCA basis .npz if available, else return None."""
-    pca_path = os.path.join(pca_basis_dir, f"pca_{action_name}.npz")
-    if os.path.exists(pca_path):
-        data = np.load(pca_path)
-        basis = {
-            "V_pca": data["V_pca"],
-            "mean_delta": data["mean_delta"],
-        }
-        if "explained_variance" in data:
-            basis["explained_variance"] = data["explained_variance"]
-        if "rest_pose" in data:
-            basis["rest_pose"] = data["rest_pose"]
-        K = basis["V_pca"].shape[0]
-        if "explained_variance_ratio" in data:
-            cumvar = np.cumsum(data["explained_variance_ratio"])
-            print(f"[PCA] Loaded {pca_path}: K={K}, cumulative variance={cumvar[-1]*100:.2f}%")
-        else:
-            print(f"[PCA] Loaded {pca_path}: K={K}")
-        return basis
-    else:
-        print(f"[PCA] No basis found at {pca_path} - run 'compute-pca' first "
-              f"(the decoder requires a PCA basis).")
-        return None
+def _load_pca_basis(name, pca_basis_dir):
+    """Load the PCA basis that compute-pca saved for an action or for Categories."""
+    path = os.path.join(pca_basis_dir, f"pca_{name}.npz")
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"No PCA basis at {path}. Run 'python main.py compute-pca' first.")
+    with np.load(path) as data:
+        basis = dict(data)
+    captured = basis["explained_variance_ratio"].sum() * 100
+    print(f"[PCA] Loaded {path}: K={len(basis['V_pca'])}, cumulative variance={captured:.2f}%")
+    return basis
 
 
-def _maybe_load_pca_basis(action_name, config):
-    return _load_pca_basis(action_name, config.get("pca_basis_dir", "pca_basis"))
-
-
-def _make_model(action_name, input_size, output_size, device, config, pca_basis=None):
-    """Build a fresh lstm_attn_pca model from a flattened training config."""
-    category_size = int(config.get("category_size", 4)) if action_name == "Categories" else None
+def _make_model(clip, device, cfg, pca_basis, category_size=None):
+    """Build an untrained model that fits the size of a clip."""
     return MotionSynthesisModel(
-        input_size=input_size,
-        hidden_size=config.get("hidden_size", 40),
-        num_layers=config.get("num_layers", 2),
-        output_size=output_size,
+        input_size=clip.bones_matrices.size(1),
+        hidden_size=cfg["hidden_size"],
+        num_layers=cfg["num_layers"],
+        output_size=clip.mesh_data.size(1),
         pca_basis=pca_basis,
         device=device,
         category_size=category_size,
-        fc_hidden=config.get("fc_hidden", 128),
-        proj_dim=config.get("proj_dim", 128),
-        encoder_dropout=config.get("encoder_dropout", 0.05),
-        first_pose_dropout=config.get("first_pose_dropout", 0.1),
+        fc_hidden=cfg["fc_hidden"],
+        proj_dim=cfg["proj_dim"],
+        encoder_dropout=cfg["encoder_dropout"],
+        first_pose_dropout=cfg["first_pose_dropout"],
     )
 
 
-def _safe_load_state_dict(model, path, device):
-    """Load a checkpoint, tolerating missing/unexpected keys (for PCA buffers)."""
+def _continue_from_checkpoint(model, path, device):
+    """Start from the model of an earlier training, if there is one that fits."""
     if not os.path.exists(path):
         print(f"  No checkpoint at {path}, using fresh weights.")
         return
     state = torch.load(path, map_location=device, weights_only=True)
-    # Defensive: strip torch.compile's "_orig_mod." prefix because torch.compile
-    # wraps the module, so a checkpoint saved from the compiled model carries it.
-    if isinstance(state, dict) and any(k.startswith("_orig_mod.") for k in state):
-        state = {
-            (k[len("_orig_mod."):] if k.startswith("_orig_mod.") else k): v
-            for k, v in state.items()
-        }
-    try:
-        missing, unexpected = model.load_state_dict(state, strict=False)
-    except RuntimeError as exc:
-        print(f"  Existing checkpoint is incompatible with this config; starting fresh. ({exc})")
+    # Compare first: load_state_dict fills the layers that fit before it reports the others.
+    if _shapes(state) != _shapes(model.state_dict()):
+        print(f"  {path} was trained with other settings, using fresh weights.")
         return
-    if missing:
-        print(f"  Missing keys: {missing}")
-    if unexpected:
-        print(f"  Unexpected keys: {unexpected}")
+    model.load_state_dict(state)
+    print(f"  Continuing from {path}")
+
+
+def _shapes(state):
+    return {name: tuple(value.shape) for name, value in state.items()}
+
+
+def _names_to_run(choice, actions):
+    """The models meant by the command line: one, one per action, or those plus Categories."""
+    if choice is None or choice == "all":
+        return [*actions, "Categories"]
+    if choice == "per-action":
+        return actions
+    return [choice]
+
+
+def _category_clips(all_animations, category_vectors):
+    """One clip per action, each with its category vector."""
+    clips = []
+    for action, vector in category_vectors.items():
+        if not all_animations.get(action):
+            print(f"  [SKIP] No data for '{action}'")
+            continue
+        clip = copy.copy(all_animations[action][0])
+        clip.category_vector = vector
+        clips.append(clip)
+    return clips
 
 
 def makeFile(data, name):
@@ -219,22 +183,6 @@ def makeFile(data, name):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     np.save(path, data)
     print(f"Saved {path}")
-
-
-def plot_losses(train_list, eval_list, title):
-    """Plot train vs eval loss curves (matplotlib, non-blocking)."""
-    try:
-        import matplotlib.pyplot as plt
-        plt.figure()
-        plt.plot(train_list, label="Train")
-        plt.plot(eval_list, label="Eval")
-        plt.title(title)
-        plt.legend()
-        os.makedirs("plots", exist_ok=True)
-        plt.savefig(f"plots/{title.replace(' ', '_')}.png", dpi=600)
-        plt.close()
-    except Exception:
-        pass  # matplotlib may not be available
 
 
 # Synthesis helpers (motion blending)
@@ -265,13 +213,6 @@ def slerp(a, b, t):
     return result
 
 
-def clip_latent(model, bone_matrices, first_pose):
-    """The numbers a model's decoder works on, for one clip: (B, T, 2H)."""
-    encoded, _ = model.encoder(bone_matrices)
-    first = model.encoder_firstPose(first_pose).unsqueeze(1).expand(-1, encoded.size(1), -1)
-    return model.attention(encoded, first)
-
-
 def decode_blend(model, latent_a, latent_b, share_b):
     """Mix two clips, with share_b between 0 (only a) and 1 (only b) -> (T, V*3)."""
     length = max(latent_a.size(1), latent_b.size(1))
@@ -289,9 +230,8 @@ def synthesis(models, clips, device):
     latents = {}
     with torch.no_grad():
         for action, model in models.items():
-            model.set_evaluation_mode()
-            bone_matrices, first_pose, _, _ = next(iter(clips[action]))
-            latents[action] = clip_latent(model, bone_matrices.to(device), first_pose.to(device))
+            model.eval()
+            latents[action] = model.encode(*clips[action].model_input(device))
 
         def blend_and_save(decoder, a, b, name, percent_b=50):
             out = decode_blend(models[decoder], latents[a], latents[b], percent_b / 100)
@@ -311,21 +251,13 @@ def synthesis(models, clips, device):
         blend_and_save("LookOverShoulder", "Walk", "Jump", "synthesis_Walk&Jump_LookOverShoulder")
 
 
-def CategoriesSynthesis(model, evalTrain, device):
-    """Synthesize motion from the categories model with a custom category vector."""
-    model.set_evaluation_mode()
-
+def CategoriesSynthesis(model, clip, device):
+    """Give the Categories model one clip and save its version as "Walk"."""
+    model.eval()
+    category = torch.tensor([CATEGORY_VECTORS["Walk"]], device=device)
     with torch.no_grad():
-        for _, (bone_matrices, firstpose, _, _, _, _) in enumerate(evalTrain):
-            bone_matrices = bone_matrices.to(device)
-            firstpose = firstpose.to(device)
-
-            category = torch.tensor([0.0, 0.0, 0.0, 1.0], device=device).unsqueeze(0)
-            output = model(bone_matrices, firstpose, category)
-            output = output.squeeze(0).cpu().detach().numpy()
-
-        print(output.shape)
-        makeFile(output, "Categories")
+        output = model(*clip.model_input(device), category)
+    makeFile(output.squeeze(0).cpu().numpy(), "Categories")
 
 
 # Subcommand: train
@@ -337,263 +269,105 @@ def _set_seed(seed):
     torch.manual_seed(seed)  # also seeds the GPU
 
 
+def _train_model(name, clips, cfg, device, base_npy_path):
+    """Train one model on ``clips``: those of one action, or one of every action."""
+    _set_seed(cfg["seed"])
+    print(f"\n{'='*70}\n  Training: {name}\n{'='*70}")
+
+    is_categories = clips[0].category_vector is not None
+    original_clips = clips if is_categories else clips[:1]
+    if cfg["use_speed_augmentation"]:
+        train_clips = augment_speed_variants(clips, cfg["speed_factors"])
+        print(f"Augmentation: {len(clips)} -> {len(train_clips)} clips")
+    else:
+        train_clips = clips
+        print(f"Augmentation disabled: {len(clips)} clips")
+
+    model = _make_model(clips[0], device, cfg, _load_pca_basis(name, cfg["pca_basis_dir"]),
+                        category_size=cfg["category_size"] if is_categories else None)
+    os.makedirs(TRAINED_MODELS_DIR, exist_ok=True)
+    model_path = os.path.join(TRAINED_MODELS_DIR, f"best_model_{name}.pth")
+    _continue_from_checkpoint(model, model_path, device)
+
+    geometry = {clip.action_name: get_geometry_data_for_animation(clip, device, base_npy_path)
+                for clip in original_clips}
+    character = clips[0].character_name
+    training_output, evaluation_output = Trainer(
+        model.to(device),
+        _loader(train_clips, shuffle=True),
+        _loader(original_clips),
+        geometry if is_categories else geometry[name],
+        cfg, device, model_path, action_name=name, character_name=character,
+    ).run()
+    if training_output is not None:
+        makeFile(training_output.cpu().numpy(), f"{character}_{name}_training")
+        makeFile(evaluation_output.cpu().numpy(), f"{character}_{name}_evaluation")
+
+
 def cmd_train(args):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.backends.cudnn.benchmark = True
     _print_device_info(device)
 
-    run_config = load_config(getattr(args, "version", None), getattr(args, "config", None))
-    base_npy_path = run_config.get("character", {}).get("data_path", BASE_NPY_PATH)
-    all_actions = _configured_actions(run_config)
-    category_vectors = _category_vectors_from_config(run_config)
-
-    # TF32 matmuls: speedup on the big first-pose/decoder Linears (23,475<->128).
-    # Off by default so FP32 runs are reproducible; enable via a custom --config
-    # with training.gpu.tf32: true.
-    # NOTE: TF32 is not bit-identical to FP32; treat as metric-compatible only.
-    use_tf32 = bool(run_config.get("training", {}).get("gpu", {}).get("tf32", False))
+    config = load_config(args.version, args.config)
+    # Off by default, so that runs can be repeated exactly.
+    use_tf32 = config["training"]["gpu"]["tf32"]
     torch.backends.cuda.matmul.allow_tf32 = use_tf32
     torch.backends.cudnn.allow_tf32 = use_tf32
     if use_tf32:
-        torch.set_float32_matmul_precision("high")
         print("[speed] TF32 matmuls enabled (metric-compatible, not bitwise FP32)")
 
-    action = args.action
-    is_all = action is None or action == "all"
-    is_per_action = action == "per-action"
-    is_categories = action == "Categories"
-    actions_to_train = all_actions if (is_all or is_per_action) else ([action] if not is_categories else [])
-
-    # Load all animations
+    base_npy_path = config["character"]["data_path"]
     all_animations = load_animations_from_folders(base_npy_path, device)
     if not all_animations:
         print(f"ERROR: No animation data found in {base_npy_path}. "
               "Each sub-folder needs *bone_transforms*.npy and *deformed_vertices*.npy.")
         return
 
-    first_clip = next(iter(all_animations.values()))[0]
-    input_size = first_clip.bones_matrices.size(1)
-    output_size = first_clip.mesh_data.size(1)
-
-    os.makedirs(run_config.get("paths", {}).get("loss_plots", "losses"), exist_ok=True)
-
-    # --- Per-action training ---
-    for act in actions_to_train:
-        cfg = flatten_for_trainer(run_config, act)
-        _set_seed(cfg["seed"])
-        _setup_logging(act)
-        print(f"\n{'='*70}\n  Training: {act}\n{'='*70}")
-
-        samples = all_animations.get(act, [])
-        if not samples:
-            print(f"  [SKIP] No animation data found for '{act}'. "
-                  f"Available actions: {list(all_animations.keys())}")
+    category_vectors = _category_vectors(config["actions"])
+    for name in _names_to_run(args.action, list(category_vectors)):
+        if name == "Categories":
+            clips = _category_clips(all_animations, category_vectors)
+        else:
+            clips = all_animations.get(name, [])
+        if not clips:
+            print(f"  [SKIP] No animation data found for '{name}'. "
+                  f"Available actions: {list(all_animations)}")
             continue
-        if cfg.get("use_speed_augmentation", True):
-            speed_factors = tuple(cfg.get("speed_factors", (0.8, 1.2)))
-            augmented = augment_speed_variants(samples, speed_factors)
-            print(f"Augmentation: {len(samples)} -> {len(augmented)} clips")
-        else:
-            augmented = list(samples)
-            print(f"Augmentation disabled: {len(samples)} clips")
-
-        fullseq_loader = DataLoader(
-            CustomDataset(samples[:1]),
-            batch_size=1,
-            **_dataloader_kwargs(cfg, device, shuffle=False),
-        )
-        if cfg.get("skip_phase2", False):
-            train_loader = fullseq_loader
-            val_loader = fullseq_loader
-            print("Phase 2 disabled: using full-sequence training only")
-        else:
-            # Two-phase training on whole clips (MSE warm-up -> geometry losses).
-            # Train on the (speed-)augmented clips at batch_size 1 (variable clip
-            # lengths cannot be batched); validate on the canonical clip.
-            train_loader = DataLoader(
-                CustomDataset(augmented),
-                batch_size=1,
-                **_dataloader_kwargs(cfg, device, shuffle=True),
-            )
-            val_loader = fullseq_loader
-            print(f"Phase 2 full-sequence: {len(augmented)} clips")
-
-        pca_basis = _maybe_load_pca_basis(act, cfg)
-        model = _make_model(act, input_size, output_size, device, cfg, pca_basis)
-
-        os.makedirs(TRAINED_MODELS_DIR, exist_ok=True)
-        model_path = os.path.join(TRAINED_MODELS_DIR, f"best_model_{act}.pth")
-        _safe_load_state_dict(model, model_path, device)
-        model = model.to(device)
-
-        optimizer_lr = cfg.get("phase1_lr", 1e-3) if cfg.get("skip_phase2", False) else cfg.get("phase2_lr", 1e-4)
-        optimizer = torch.optim.Adam(
-            model.parameters(),
-            lr=optimizer_lr,
-            weight_decay=cfg.get("weight_decay", 1e-4),
-        )
-
-        eval_anim = samples[0]
-        geom = get_geometry_data_for_animation(eval_anim, device, base_npy_path)
-        faces_t, rest_t, n_v, init_vol, L, edges, rel = geom
-
-        train_evaluate(
-            model, train_loader, val_loader, cfg["num_epochs"],
-            nn.MSELoss(), optimizer, model_path, eval_anim, device,
-            full_seq_loader=fullseq_loader,
-            warmup_epochs=cfg["warmup_epochs"],
-            action_config=cfg,
-            faces_tensor=faces_t, rest_pose_tensor=rest_t, L=L,
-            num_vertices=n_v, initial_volume=init_vol,
-            edges=edges, rest_edge_lengths=rel,
-            make_file_fn=makeFile,
-        )
-
-    # --- Categories training ---
-    if is_categories or (is_all and not is_per_action):
-        cfg = flatten_for_trainer(run_config, "Categories")
-        _set_seed(cfg["seed"])
-        _setup_logging("Categories")
-        print(f"\n{'='*70}\n  Training: Categories\n{'='*70}")
-
-        cat_animations = []
-        for act in all_actions:
-            samples = all_animations.get(act, [])
-            if not samples:
-                print(f"  [SKIP] No data for '{act}' - cannot build categories")
-                continue
-            anim = samples[0]
-            cat_anim = AnimationCategory(
-                anim.bones_matrices, anim.mesh_data, anim.Avg_mesh,
-                category_vectors[act], anim.character_name, anim.action_name,
-                rest_pose=anim.rest_pose,
-            )
-            cat_animations.append(cat_anim)
-
-        if cfg.get("use_speed_augmentation", True):
-            speed_factors = tuple(cfg.get("speed_factors", (0.8, 1.2)))
-            augmented = augment_speed_variants_category(cat_animations, speed_factors)
-            print(f"Augmentation: {len(cat_animations)} -> {len(augmented)} clips")
-        else:
-            augmented = list(cat_animations)
-            print(f"Augmentation disabled: {len(cat_animations)} clips")
-
-        fullseq_loader = DataLoader(
-            CustomDataset(cat_animations),
-            batch_size=1,
-            **_dataloader_kwargs(cfg, device, shuffle=False),
-        )
-        if cfg.get("skip_phase2", False):
-            train_loader = fullseq_loader
-            val_loader = fullseq_loader
-            print("Phase 2 disabled: using full-sequence training only")
-        else:
-            # Two-phase training on whole clips (MSE warm-up -> geometry losses).
-            train_loader = DataLoader(
-                CustomDataset(augmented),
-                batch_size=1,
-                **_dataloader_kwargs(cfg, device, shuffle=True),
-            )
-            val_loader = fullseq_loader
-            print(f"Phase 2 full-sequence: {len(augmented)} clips")
-
-        pca_basis = _maybe_load_pca_basis("Categories", cfg)
-        model = _make_model("Categories", input_size, output_size, device, cfg, pca_basis)
-
-        os.makedirs(TRAINED_MODELS_DIR, exist_ok=True)
-        model_path = os.path.join(TRAINED_MODELS_DIR, "best_model_Categories.pth")
-        _safe_load_state_dict(model, model_path, device)
-        model = model.to(device)
-
-        optimizer_lr = cfg.get("phase1_lr", 1e-3) if cfg.get("skip_phase2", False) else cfg.get("phase2_lr", 1e-4)
-        optimizer = torch.optim.Adam(
-            model.parameters(),
-            lr=optimizer_lr,
-            weight_decay=cfg.get("weight_decay", 1e-4),
-        )
-
-        geometry_per_action = {}
-        for sample in cat_animations:
-            geometry_per_action[sample.action_name] = get_geometry_data_for_animation(
-                sample, device, base_npy_path,
-            )
-
-        train_evaluate(
-            model, train_loader, val_loader, cfg["num_epochs"],
-            nn.MSELoss(), optimizer, model_path, cat_animations[0], device,
-            geometry_per_action=geometry_per_action,
-            full_seq_loader=fullseq_loader,
-            warmup_epochs=cfg["warmup_epochs"],
-            action_config=cfg,
-            output_label="Categories",
-            make_file_fn=makeFile,
-        )
+        with _log_to(f"train_{name}.log"):
+            _train_model(name, clips, flatten_for_trainer(config, name), device, base_npy_path)
 
 
 # Subcommand: evaluate
 
-def _category_clips(all_animations):
-    """One clip per action, each with its category vector."""
-    clips = []
-    for act in ALL_ACTIONS:
-        samples = all_animations.get(act, [])
-        if not samples:
-            print(f"  [SKIP] No data for '{act}'")
-            continue
-        anim = samples[0]
-        clips.append(AnimationCategory(
-            anim.bones_matrices, anim.mesh_data, anim.Avg_mesh,
-            CATEGORY_VECTORS[act], anim.character_name, anim.action_name,
-            rest_pose=anim.rest_pose,
-        ))
-    return clips
-
-
 def cmd_evaluate(args, checkpoints_dir=SUBMITTED_CHECKPOINTS_DIR):
-    from training.trainer import evaluate_epoch
-
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     _print_device_info(device)
 
     all_animations = load_animations_from_folders(BASE_NPY_PATH, device)
-    if args.action is None or args.action == "all":
-        actions = ALL_ACTIONS + ["Categories"]
-    elif args.action == "per-action":
-        actions = ALL_ACTIONS
-    else:
-        actions = [args.action]
-
-    for act in actions:
+    for act in _names_to_run(args.action, ACTIONS):
         model_path = os.path.join(checkpoints_dir, f"best_model_{act}.pth")
         if not os.path.exists(model_path):
             print(f"[SKIP] {model_path} not found")
             continue
 
         is_categories = act == "Categories"
-        clips = _category_clips(all_animations) if is_categories else all_animations.get(act, [])[:1]
+        if is_categories:
+            clips = _category_clips(all_animations, CATEGORY_VECTORS)
+        else:
+            clips = all_animations.get(act, [])[:1]
         if not clips:
             print(f"  [SKIP] No animation data for '{act}' - cannot evaluate")
             continue
 
-        model = load_checkpoint(model_path, device)
-        model.eval()
-
         geometry = {clip.action_name: get_geometry_data_for_animation(clip, device, BASE_NPY_PATH)
                     for clip in clips}
-        if is_categories:
-            geometry_args = {"geometry_per_action": geometry}
-        else:
-            faces_t, rest_t, n_v, init_vol, L, edges, rel = geometry[act]
-            geometry_args = dict(
-                faces_tensor=faces_t, rest_pose_tensor=rest_t, L=L,
-                num_vertices=n_v, initial_volume=init_vol,
-                edges=edges, rest_edge_lengths=rel,
-            )
-
         result = evaluate_epoch(
-            model, DataLoader(CustomDataset(clips), 1, shuffle=False), nn.MSELoss(), device,
-            vol_weight=0.01, curv_weight=0.01, edge_weight=0.02,
-            mode="taketime", **geometry_args,
+            load_checkpoint(model_path, device),
+            _loader(clips), nn.MSELoss(), device,
+            geometry if is_categories else geometry[act],
+            LossWeights(volume=0.01, curvature=0.01, edge=0.02),
+            print_time=True,
         )
         label = f"{act} (average of {len(clips)} clips)" if is_categories else act
         print(f"\n{label}: DistPer={result['disperglobal']:.2f}%  "
@@ -604,14 +378,8 @@ def cmd_evaluate(args, checkpoints_dir=SUBMITTED_CHECKPOINTS_DIR):
 # Subcommand: compute-pca
 
 def cmd_compute_pca(args):
-    from pca.compute_pca_basis import compute_pca_for_action, compute_pca_categories, main as pca_main
-    # Delegate to the PCA module's own argument parsing
-    sys.argv = ["compute_pca_basis"]
-    if args.action:
-        sys.argv.append(args.action)
-    if args.n_components:
-        sys.argv.extend(["--n_components", str(args.n_components)])
-    pca_main()
+    from pca.compute_pca_basis import compute_bases  # only this command needs scikit-learn
+    compute_bases(args.action, args.n_components)
 
 
 # Subcommand: train-evaluate
@@ -634,33 +402,24 @@ def cmd_synthesis(args):
     all_animations = load_animations_from_folders(BASE_NPY_PATH, device)
 
     models = {}
-    eval_loaders = {}
-    for act in ALL_ACTIONS:
+    for act in ACTIONS:
         model_path = os.path.join(SUBMITTED_CHECKPOINTS_DIR, f"best_model_{act}.pth")
         if not os.path.exists(model_path):
             print(f"[SKIP] {model_path} not found - cannot run synthesis")
             return
-        model = load_checkpoint(model_path, device)
-        models[act] = model
-
-        samples = all_animations.get(act, [])
-        if not samples:
+        if not all_animations.get(act):
             print(f"[SKIP] No data for '{act}' - cannot run synthesis")
             return
-        eval_loaders[act] = DataLoader(CustomDataset(samples[:1]), 1, shuffle=False)
+        models[act] = load_checkpoint(model_path, device)
 
-    print(f"\nRunning cross-action synthesis...")
-    synthesis(models, eval_loaders, device)
+    print("\nRunning cross-action synthesis...")
+    synthesis(models, {act: all_animations[act][0] for act in ACTIONS}, device)
     print("Synthesis complete.")
 
-    # Categories synthesis
-    cat_model_path = os.path.join(SUBMITTED_CHECKPOINTS_DIR, "best_model_Categories.pth")
-    if os.path.exists(cat_model_path):
-        cat_model = load_checkpoint(cat_model_path, device)
-
-        cat_animations = _category_clips(all_animations)
-        cat_loader = DataLoader(CustomDataset(cat_animations[:1]), 1, shuffle=False)
-        CategoriesSynthesis(cat_model, cat_loader, device)
+    categories_path = os.path.join(SUBMITTED_CHECKPOINTS_DIR, "best_model_Categories.pth")
+    if os.path.exists(categories_path):
+        CategoriesSynthesis(load_checkpoint(categories_path, device),
+                            all_animations[ACTIONS[0]][0], device)
         print("Categories synthesis complete.")
 
 
@@ -676,7 +435,7 @@ def build_parser():
     p_train = sub.add_parser("train", help="Train per-action or Categories model")
     p_train.add_argument("action", nargs="?", default=None,
                          help="Walk / Jump / Turn / LookOverShoulder / Categories / per-action / all")
-    p_train.add_argument("--version", choices=_VERSION_CHOICES, default=None,
+    p_train.add_argument("--version", choices=sorted(VERSION_PRESETS), default=None,
                          help="Training preset (lstm_attn_pca = deployed full-sequence Phase-2 schedule)")
     p_train.add_argument("--config", default=None,
                          help="Custom YAML config to merge over the default/preset")
@@ -695,7 +454,7 @@ def build_parser():
     p_te = sub.add_parser("train-evaluate", help="Train then evaluate in sequence")
     p_te.add_argument("action", nargs="?", default=None,
                       help="Walk / Jump / Turn / LookOverShoulder / Categories / per-action / all")
-    p_te.add_argument("--version", choices=_VERSION_CHOICES, default=None,
+    p_te.add_argument("--version", choices=sorted(VERSION_PRESETS), default=None,
                       help="Training preset (lstm_attn_pca = deployed full-sequence Phase-2 schedule)")
     p_te.add_argument("--config", default=None,
                       help="Custom YAML config to merge over the default/preset during training")

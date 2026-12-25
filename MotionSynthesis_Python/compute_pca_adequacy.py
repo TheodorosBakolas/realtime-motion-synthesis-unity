@@ -24,12 +24,13 @@ from pathlib import Path
 
 import numpy as np
 
-# paths and ACTIONS are hardcoded to the Paladin dataset because this is a
+from data.actions import ACTIONS
+
+# paths are hardcoded to the Paladin dataset because this is a
 # thesis-evidence script, not a general tool; K is read from the stored basis
 # (see adequacy() below) instead of being re-chosen here, so the number stays honest.
 DATA = "npy_files/Paladin"
 PCA = "pca_basis"
-ACTIONS = ["Walk", "Jump", "Turn", "LookOverShoulder"]
 OUT_CSV = str(Path(__file__).resolve().parent.parent / "evidence" / "pca_adequacy.csv")
 
 
@@ -71,43 +72,48 @@ def adequacy(deltas, npz):
                rmse=rmse, max_vertex_l2=max_vertex_l2, stored_cum=stored_cum)
 
 
-rows = []
-# per-action
-for a in ACTIONS:
-    deltas, F = load_clip_deltas(a)
-    npz = np.load(os.path.join(PCA, f"pca_{a}.npz"))
-    m = adequacy(deltas, npz)
-    m.update(action=a, frames=F)
+def main(out_csv=OUT_CSV):
+    rows = []
+    # per-action
+    for a in ACTIONS:
+        deltas, F = load_clip_deltas(a)
+        npz = np.load(os.path.join(PCA, f"pca_{a}.npz"))
+        m = adequacy(deltas, npz)
+        m.update(action=a, frames=F)
+        rows.append(m)
+
+    # Categories: each action's own-rest deltas concatenated, projected on the shared basis
+    cat_deltas = np.concatenate([load_clip_deltas(a)[0] for a in ACTIONS], axis=0)
+    cat_frames = cat_deltas.shape[0]
+    npz_cat = np.load(os.path.join(PCA, "pca_Categories.npz"))
+    m = adequacy(cat_deltas, npz_cat)
+    m.update(action="Categories", frames=cat_frames)
     rows.append(m)
 
-# Categories: each action's own-rest deltas concatenated, projected on the shared basis
-cat_deltas = np.concatenate([load_clip_deltas(a)[0] for a in ACTIONS], axis=0)
-cat_frames = cat_deltas.shape[0]
-npz_cat = np.load(os.path.join(PCA, "pca_Categories.npz"))
-m = adequacy(cat_deltas, npz_cat)
-m.update(action="Categories", frames=cat_frames)
-rows.append(m)
+    # write CSV
+    os.makedirs(os.path.dirname(out_csv), exist_ok=True)
+    cols = ["action", "frames", "K", "var_capt", "rel_rms", "rmse", "max_vertex_l2",
+            "stored_cum", "ortho_err"]
+    with open(out_csv, "w", encoding="utf-8") as f:
+        f.write(",".join(cols) + "\n")
+        for r in rows:
+            f.write(",".join(str(r[c]) for c in cols) + "\n")
 
-# write CSV
-os.makedirs(os.path.dirname(OUT_CSV), exist_ok=True)
-cols = ["action", "frames", "K", "var_capt", "rel_rms", "rmse", "max_vertex_l2",
-        "stored_cum", "ortho_err"]
-with open(OUT_CSV, "w", encoding="utf-8") as f:
-    f.write(",".join(cols) + "\n")
+    # print Markdown
+    print("WROTE", out_csv)
+    print()
+    print("| Action | Clip frames | K | Variance captured | Rel. RMS err | RMSE (units) | Max vertex L2 | Stored cum. ratio* |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|")
     for r in rows:
-        f.write(",".join(str(r[c]) for c in cols) + "\n")
+        print(f"| {r['action']} | {r['frames']} | {r['K']} | {r['var_capt']:.3f}% | "
+              f"{r['rel_rms']:.3f}% | {r['rmse']:.5f} | {r['max_vertex_l2']:.5f} | {r['stored_cum']:.2f}% |")
+    print()
+    print("*Stored cum. ratio = cumulative explained_variance_ratio in the .npz "
+          "(normalised WITHIN the retained K); shown only to demonstrate it is ~100% "
+          "for every action and therefore cannot justify K on its own.")
+    print()
+    print("Max orthonormality error across bases:", max(r["ortho_err"] for r in rows))
 
-# print Markdown
-print("WROTE", OUT_CSV)
-print()
-print("| Action | Clip frames | K | Variance captured | Rel. RMS err | RMSE (units) | Max vertex L2 | Stored cum. ratio* |")
-print("|---|---:|---:|---:|---:|---:|---:|---:|")
-for r in rows:
-    print(f"| {r['action']} | {r['frames']} | {r['K']} | {r['var_capt']:.3f}% | "
-          f"{r['rel_rms']:.3f}% | {r['rmse']:.5f} | {r['max_vertex_l2']:.5f} | {r['stored_cum']:.2f}% |")
-print()
-print("*Stored cum. ratio = cumulative explained_variance_ratio in the .npz "
-      "(normalised WITHIN the retained K); shown only to demonstrate it is ~100% "
-      "for every action and therefore cannot justify K on its own.")
-print()
-print("Max orthonormality error across bases:", max(r["ortho_err"] for r in rows))
+
+if __name__ == "__main__":
+    main()
