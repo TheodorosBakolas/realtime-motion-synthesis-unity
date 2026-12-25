@@ -258,6 +258,12 @@ def train_epoch(
 
 # Single-epoch evaluation loop
 
+def _wait_for_gpu(device):
+    """GPU work runs in the background, so wait for it before reading the clock."""
+    if "cuda" in str(device):
+        torch.cuda.synchronize()
+
+
 def evaluate_epoch(
     model,
     eval_loader,
@@ -316,6 +322,7 @@ def evaluate_epoch(
             mesh_avg = mesh_avg.to(device, non_blocking=True)
 
             if mode == "taketime":
+                _wait_for_gpu(device)
                 start_time = time.time()
 
             if is_categories:
@@ -324,6 +331,7 @@ def evaluate_epoch(
                 predicted_mesh = model(bone_matrices, first_frame)
 
             if mode == "taketime":
+                _wait_for_gpu(device)
                 seq_len = bone_matrices.shape[1]
                 elapsed = time.time() - start_time
                 print(f"Time for Mesh generation for whole animation: {elapsed} seconds")
@@ -455,7 +463,8 @@ def log_training_results(
     wd = optimizer.param_groups[0].get("weight_decay", 0.0)
 
     best_mse = best_eval_metrics["mse"]
-    per_vertex_l2 = math.sqrt(best_mse) if best_mse > 0 else 0.0
+    # The MSE averages over x, y and z, so a vertex's squared distance is 3 times that.
+    per_vertex_l2 = math.sqrt(3 * best_mse) if best_mse > 0 else 0.0
 
     train_total = final_train_metrics["total"]
     val_total = final_eval_metrics["total"]
@@ -521,7 +530,7 @@ def log_training_results(
     print(f"  Best val Edge loss:      {best_eval_metrics.get('edge', 0.0):.6f}")
     print(f"  Best val DistPer global: {best_eval_metrics['disperglobal']:.2f}%")
     print(f"  Best val DistPer/frame:  {best_eval_metrics['disperperframemean']:.2f}%")
-    print(f"  Per-vertex mean L2:      {per_vertex_l2:.6f}")
+    print(f"  Per-vertex RMS L2:       {per_vertex_l2:.6f}")
     print(f"  Max vertex L2 error:     {best_eval_metrics.get('max_vertex_l2', 0.0):.6f}")
     print(f"  Train/Val gap ratio:     {gap_ratio:.4f}  "
           f"{'(overfitting)' if gap_ratio < 0.8 else '(ok)'}")
@@ -564,6 +573,18 @@ def _geom_kwargs(faces_tensor, rest_pose_tensor, L, num_vertices,
 
 
 # Two-phase training orchestration
+
+def selection_score(metrics, vol_weight, curv_weight, edge_weight):
+    """Phase 2 score for choosing the best epoch (lower is better).
+
+    Uses the full geometry weights in every epoch. The weights in the training loss
+    grow during the ramp, so its totals can't be compared between epochs.
+    """
+    return (metrics["mse"]
+            + vol_weight * metrics["volume"]
+            + curv_weight * metrics["curv"]
+            + edge_weight * metrics.get("edge", 0.0))
+
 
 DEFAULT_TRAIN_CONFIG = {
     "phase1_lr":              1e-3,
@@ -720,9 +741,8 @@ def train_evaluate(
                   ("mse", "volume", "curvature", "edge", "dpg", "dpf", "total")}
     phase1_logged_epochs = 0
 
-    best_val_loss = float("inf")
+    best_score = float("inf")
     best_fs_distper = float("inf")
-    best_fs_total = float("inf")
     best_epoch = 0
     best_eval_metrics = {}
     best_model_state = None
@@ -887,8 +907,6 @@ def train_evaluate(
             if use_early_stopping and w_distper <= warmup_target and w_epoch >= warmup_target_min_epoch:
                 print(f"  Warmup target reached at epoch {w_epoch}: "
                       f"DistPer={w_distper:.2f}% <= {warmup_target:.1f}%")
-                best_warmup_state = {k: v.clone() for k, v in _sd_module(model).state_dict().items()}
-                best_warmup_loss = w_eval_total
                 break
 
         # Restore best Phase 1 weights
@@ -916,6 +934,7 @@ def train_evaluate(
         phase1_baseline = {
             "mse": p1_eval["mse"],
             "distper": p1_eval["disperglobal"],
+            "distper_per_frame": p1_eval["disperperframemean"],
             "volume": p1_eval["volume"],
             "curvature": p1_eval["curv"],
             "edge": p1_eval.get("edge", 0.0),
@@ -923,7 +942,7 @@ def train_evaluate(
         }
         print(f"\n  -- Phase 1 Baseline --")
         for k, v in phase1_baseline.items():
-            print(f"  {k:12s}: {v:.6f}" + ("%" if k == "distper" else ""))
+            print(f"  {k:12s}: {v:.6f}" + ("%" if k.startswith("distper") else ""))
 
         print(f"\n  Phase 1 done. Best warmup total: {best_warmup_loss:.6f}")
         if skip_phase2:
@@ -961,14 +980,14 @@ def train_evaluate(
         best_model_state = _sd_module(model).state_dict()
         best_epoch = 0
         best_fs_distper = phase1_baseline.get("distper", float("inf"))
-        best_fs_total = phase1_baseline.get("total", phase1_baseline.get("mse", float("inf")))
+        best_score = phase1_baseline.get("total", phase1_baseline.get("mse", float("inf")))
         best_eval_metrics = {
             "mse": phase1_baseline.get("mse", 0),
             "volume": phase1_baseline.get("volume", 0),
             "curv": phase1_baseline.get("curvature", 0),
             "edge": phase1_baseline.get("edge", 0),
             "disperglobal": phase1_baseline.get("distper", 0),
-            "disperperframemean": phase1_baseline.get("distper", 0),
+            "disperperframemean": phase1_baseline.get("distper_per_frame", 0),
             "total": phase1_baseline.get("total", phase1_baseline.get("mse", 0)),
         }
         os.makedirs(os.path.dirname(bestModelFile) or ".", exist_ok=True)
@@ -991,7 +1010,7 @@ def train_evaluate(
 
     # PHASE 2: geometry-loss training
     phase2_start_time = None
-    for epoch in range(num_epochs + 1) if not skip_phase2 else []:
+    for epoch in range(num_epochs) if not skip_phase2 else []:
         if epoch == 0:
             phase2_start_time = time.time()
 
@@ -1041,10 +1060,8 @@ def train_evaluate(
 
         #  Full-sequence eval
         fs_eval_interval = cfg.get("fs_eval_interval", 5)
-        fs_distper = float("inf")
-        fs_total = float("inf")
         run_fs = (full_seq_loader is not None and
-                  (epoch % fs_eval_interval == 0 or epoch == num_epochs))
+                  (epoch % fs_eval_interval == 0 or epoch == num_epochs - 1))
         fs_eval = None
         if run_fs:
             model.eval()
@@ -1055,7 +1072,6 @@ def train_evaluate(
                 use_amp=use_amp,
             )
             fs_distper = fs_eval["disperglobal"]
-            fs_total = fs_eval.get("total", fs_eval["mse"])
             if epoch % 50 == 0:
                 fgt = ""
                 if phase1_baseline:
@@ -1102,43 +1118,19 @@ def train_evaluate(
                 except PermissionError:
                     time.sleep(0.1)
 
-        if run_fs and fs_total < best_fs_total:
-            best_fs_total = fs_total
-            best_fs_distper = fs_distper
+        # All epochs share one best score, so a worse epoch never replaces a better one.
+        epoch_eval = fs_eval if run_fs else eval_losses
+        score = selection_score(epoch_eval, p2_vol_target, p2_curv_target, p2_edge_target)
+        # The epochs between two full-sequence evals count only if they use the same clips.
+        is_comparable = (run_fs or full_seq_loader is None
+                         or full_seq_loader is evaluate_loader)
+        if is_comparable and score < best_score:
+            best_score = score
+            best_fs_distper = epoch_eval["disperglobal"]
             best_epoch = epoch
             patience_counter = 0
-            best_eval_metrics = {
-                "mse": fs_eval["mse"],
-                "volume": fs_eval.get("volume", 0.0),
-                "curv": fs_eval.get("curv", 0.0),
-                "edge": fs_eval.get("edge", 0.0),
-                "max_vertex_l2": fs_eval.get("max_vertex_l2", 0.0),
-                "disperglobal": fs_eval["disperglobal"],
-                "disperperframemean": fs_eval["disperperframemean"],
-                "total": fs_eval.get("total", 0.0),
-            }
-            for k, v in fs_eval.items():
-                if k.startswith("mse_"):
-                    best_eval_metrics[k] = v
-            best_model_state = _sd_module(model).state_dict()
-            last_evaluation_output = eval_losses["predicted"].cpu().detach().numpy()
-            training_output = train_losses["predicted"].cpu().detach().numpy()
-            _save_best()
-        elif run_fs:
-            patience_counter += 1
-        elif eval_losses["total"] < best_val_loss:
-            best_val_loss = eval_losses["total"]
-            best_epoch = epoch
-            patience_counter = 0
-            best_eval_metrics = {
-                "mse": eval_losses["mse"],
-                "volume": eval_losses["volume"],
-                "curv": eval_losses["curv"],
-                "edge": eval_losses["edge"],
-                "disperglobal": eval_losses["disperglobal"],
-                "disperperframemean": eval_losses["disperperframemean"],
-                "total": eval_losses["total"],
-            }
+            best_eval_metrics = {k: v for k, v in epoch_eval.items() if k != "predicted"}
+            best_eval_metrics["total"] = score
             best_model_state = _sd_module(model).state_dict()
             last_evaluation_output = eval_losses["predicted"].cpu().detach().numpy()
             training_output = train_losses["predicted"].cpu().detach().numpy()
@@ -1149,17 +1141,15 @@ def train_evaluate(
         # LR scheduler step
         if scheduler is not None:
             old_lr = optimizer.param_groups[0]["lr"]
-            if run_fs:
-                scheduler.step(fs_total)
-            elif full_seq_loader is None:
-                scheduler.step(eval_losses["total"])
+            if run_fs or full_seq_loader is None:
+                scheduler.step(score)
             new_lr = optimizer.param_groups[0]["lr"]
             if new_lr != old_lr:
                 print(f"  LR reduced: {old_lr:.2e} -> {new_lr:.2e} (epoch {epoch})")
 
         if use_early_stopping and patience_counter >= patience:
             print(f"  Early stopping at epoch {epoch} (no improvement for {patience} epochs, "
-                  f"best epoch {best_epoch}, TotalLoss={best_fs_total:.6f}, "
+                  f"best epoch {best_epoch}, TotalLoss={best_score:.6f}, "
                   f"DistPer={best_fs_distper:.2f}%)")
             break
 
@@ -1309,10 +1299,9 @@ def train_evaluate(
         extra_data["loss_plot_files"] = written_plots
     extra_data["action_config"] = {k: v for k, v in cfg.items() if not callable(v)}
 
-    selection_metric = best_fs_total if full_seq_loader is not None else best_val_loss
     log_training_results(
         action_name, evaluationAnimation.character_name, model, num_epochs,
-        best_epoch, selection_metric,
+        best_epoch, best_score,
         final_train, final_eval, best_eval_metrics, optimizer,
         extra=extra_data if extra_data else None,
         history_file=cfg.get("training_history_file", TRAINING_HISTORY_FILE),
@@ -1383,6 +1372,6 @@ def _revert_to_phase1(model, device, bestModelFile, phase1_model_path,
         "curv": phase1_baseline["curvature"],
         "edge": phase1_baseline.get("edge", 0.0),
         "disperglobal": phase1_baseline["distper"],
-        "disperperframemean": phase1_baseline["distper"],
+        "disperperframemean": phase1_baseline["distper_per_frame"],
         "total": phase1_baseline["mse"],
     })

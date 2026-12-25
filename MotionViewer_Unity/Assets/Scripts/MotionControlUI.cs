@@ -63,6 +63,9 @@ public class MotionControlUI : MonoBehaviour
     private readonly string[] _motionNames = { "Walk", "Jump", "Turn", "LookOverShoulder" };
     private string _lastStatusText; // avoids rebuilding the status label every frame
 
+    private const float MessageSeconds = 3f;
+    private float _messageUntil;    // until then the status label keeps showing a message
+
     // FPS tracking (Afterburner-style: current / avg / 1% low / 0.1% low)
     private const int FrameSampleCapacity = 1000;     // rolling window of frametimes
     private readonly float[] _frameTimes = new float[FrameSampleCapacity]; // ms, circular
@@ -149,7 +152,7 @@ public class MotionControlUI : MonoBehaviour
         // Update status text for the active character. Only assign when the string
         // actually changes - reassigning Text.text every frame allocates a new string
         // and forces a UI canvas rebuild, producing steady GC pressure.
-        if (c != null && _statusText != null)
+        if (c != null && _statusText != null && Time.unscaledTime >= _messageUntil)
         {
             string state = c.IsPlaying ? "Playing" : "Stopped";
             string status = $"Char {multiController.ActiveIndex + 1}/{multiController.Count} | " +
@@ -163,13 +166,37 @@ public class MotionControlUI : MonoBehaviour
 
         // Update scrub slider to match the active character's frame (unless dragging).
         if (c != null && _scrubSlider != null && !_scrubbing && c.TotalFrames > 0)
-        {
-            _scrubSlider.maxValue = c.TotalFrames - 1;
-            _scrubSlider.SetValueWithoutNotify(c.CurrentFrame);
-        }
+            ShowFrame(c);
+
+        if (c != null && _playPauseLabel != null)
+            _playPauseLabel.text = c.IsPlaying ? "Pause" : "Play";
 
         // Render FPS overlay is global (independent of characters).
         UpdateFpsDisplay();
+    }
+
+    /// <summary>Shows a message in the status label for a few seconds.</summary>
+    private void ShowMessage(string message)
+    {
+        _statusText.text = message;
+        _lastStatusText = message;
+        _messageUntil = Time.unscaledTime + MessageSeconds;
+    }
+
+    /// <summary>
+    /// Moves the scrub slider to the character's current frame. Lowering maxValue below
+    /// the slider's value counts as a change by the user and would jump to the last
+    /// frame, so the slider goes to 0 first.
+    /// </summary>
+    private void ShowFrame(CharacterInstance c)
+    {
+        float lastFrame = Mathf.Max(1, c.TotalFrames - 1);
+        if (_scrubSlider.maxValue != lastFrame)
+        {
+            _scrubSlider.SetValueWithoutNotify(0f);
+            _scrubSlider.maxValue = lastFrame;
+        }
+        _scrubSlider.SetValueWithoutNotify(c.CurrentFrame);
     }
 
     private void OnApplicationFocus(bool hasFocus)
@@ -260,12 +287,16 @@ public class MotionControlUI : MonoBehaviour
         canvasGO.AddComponent<GraphicRaycaster>();
 
         // Check for EventSystem
-        if (FindAnyObjectByType<UnityEngine.EventSystems.EventSystem>() == null)
+        var eventSystem = FindAnyObjectByType<UnityEngine.EventSystems.EventSystem>();
+        if (eventSystem == null)
         {
             var esGO = new GameObject("EventSystem");
-            esGO.AddComponent<UnityEngine.EventSystems.EventSystem>();
+            eventSystem = esGO.AddComponent<UnityEngine.EventSystems.EventSystem>();
             esGO.AddComponent<UnityEngine.EventSystems.StandaloneInputModule>();
         }
+        // The keyboard flies the camera. Without this, the same keys would also move the
+        // slider clicked last, and Space would press the last button again.
+        eventSystem.sendNavigationEvents = false;
 
         // Panel background
         var panel = CreatePanel(canvasGO.transform, "Panel",
@@ -461,19 +492,17 @@ public class MotionControlUI : MonoBehaviour
     {
         if (multiController == null) return;
 
-        bool ok = multiController.SynthesizeActive();
+        multiController.SynthesizeActive();
         CharacterInstance c = multiController.Active;
-        if (c != null) _statusText.text = c.LastStatus;
-        if (ok) _playPauseLabel.text = "Pause";
+        if (c != null) ShowMessage(c.LastStatus);
     }
 
     private void OnSynthesizeAll()
     {
         if (multiController == null) return;
 
-        multiController.SynthesizeAll();
-        _playPauseLabel.text = "Pause";
-        _statusText.text = $"Synthesized all {multiController.Count} character(s)";
+        int done = multiController.SynthesizeAll();
+        ShowMessage($"Synthesized {done} of {multiController.Count} character(s)");
     }
 
     private void OnQuit()
@@ -506,7 +535,7 @@ public class MotionControlUI : MonoBehaviour
     {
         if (multiController == null) return;
         multiController.ApplyActiveSettingsToAll();
-        _statusText.text = "Applied active settings to all characters";
+        ShowMessage("Applied active settings to all characters");
     }
 
     //  Crowd-wide transport
@@ -515,21 +544,18 @@ public class MotionControlUI : MonoBehaviour
     {
         if (multiController == null) return;
         multiController.PlayAll();
-        _playPauseLabel.text = "Pause";
     }
 
     private void OnPauseAll()
     {
         if (multiController == null) return;
         multiController.PauseAll();
-        _playPauseLabel.text = "Play";
     }
 
     private void OnStopAll()
     {
         if (multiController == null) return;
         multiController.StopAll();
-        _playPauseLabel.text = "Play";
     }
 
     /// <summary>
@@ -558,7 +584,7 @@ public class MotionControlUI : MonoBehaviour
 
     /// <summary>
     /// Repopulates the UI widgets (character label, weight sliders, decoder label,
-    /// scrub range, play/pause label) from the currently active character's state.
+    /// scrub range) from the currently active character's state.
     /// </summary>
     private void RefreshWidgetsFromActive()
     {
@@ -581,13 +607,7 @@ public class MotionControlUI : MonoBehaviour
             _decoderLabel.text = _decoderOptions[Mathf.Clamp(c.SelectedDecoder, 0, _decoderOptions.Length - 1)];
 
         if (_scrubSlider != null)
-        {
-            _scrubSlider.maxValue = Mathf.Max(1, c.TotalFrames - 1);
-            _scrubSlider.SetValueWithoutNotify(c.CurrentFrame);
-        }
-
-        if (_playPauseLabel != null)
-            _playPauseLabel.text = c.IsPlaying ? "Pause" : "Play";
+            ShowFrame(c);
     }
 
     private void OnPlayPause()
@@ -595,16 +615,8 @@ public class MotionControlUI : MonoBehaviour
         CharacterInstance c = multiController != null ? multiController.Active : null;
         if (c == null) return;
 
-        if (c.IsPlaying)
-        {
-            c.Pause();
-            _playPauseLabel.text = "Play";
-        }
-        else
-        {
-            c.Play();
-            _playPauseLabel.text = "Pause";
-        }
+        if (c.IsPlaying) c.Pause();
+        else c.Play();
     }
 
     private void OnStop()
@@ -612,7 +624,6 @@ public class MotionControlUI : MonoBehaviour
         CharacterInstance c = multiController != null ? multiController.Active : null;
         if (c == null) return;
         c.Stop();
-        _playPauseLabel.text = "Play";
     }
 
     private void OnFpsChanged(string val)
@@ -622,6 +633,7 @@ public class MotionControlUI : MonoBehaviour
             System.Globalization.CultureInfo.InvariantCulture, out float fps))
         {
             fps = Mathf.Clamp(fps, 1f, 120f);
+            _fpsInput.SetTextWithoutNotify(fps.ToString(System.Globalization.CultureInfo.InvariantCulture));
             multiController.SetFpsAll(fps);
             Debug.Log($"[MotionControlUI] Anim FPS set to {fps} (all characters)");
         }

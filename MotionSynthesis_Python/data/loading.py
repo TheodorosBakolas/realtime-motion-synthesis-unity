@@ -95,7 +95,10 @@ def load_obj_data(mesh_file):
     vertex_normals = mesh_model.vertex_normals
 
     G = mesh_model.vertex_adjacency_graph
-    rows, cols = zip(*G.edges())
+    # Each edge is listed once, so add it in both directions.
+    edges = np.array(list(G.edges()))
+    rows = np.concatenate([edges[:, 0], edges[:, 1]])
+    cols = np.concatenate([edges[:, 1], edges[:, 0]])
     data = np.ones(len(rows), dtype=np.float32)
     num_vertices = len(vertices)
     adj = coo_matrix((data, (rows, cols)), shape=(num_vertices, num_vertices))
@@ -106,7 +109,7 @@ def load_obj_data(mesh_file):
     L_sp.setdiag(deg)
 
     L_tensor = torch.sparse_coo_tensor(
-        torch.tensor([L_sp.row, L_sp.col], dtype=torch.long),
+        torch.tensor(np.stack([L_sp.row, L_sp.col]), dtype=torch.long),
         torch.tensor(L_sp.data, dtype=torch.float32),
         (num_vertices, num_vertices),
     ).coalesce()

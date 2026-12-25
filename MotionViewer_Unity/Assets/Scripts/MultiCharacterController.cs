@@ -250,12 +250,17 @@ public class MultiCharacterController : MonoBehaviour
         return ok;
     }
 
-    /// <summary>Synthesizes every character using its own decoder + weights.</summary>
-    public void SynthesizeAll()
+    /// <summary>
+    /// Synthesizes every character using its own decoder + weights.
+    /// Returns how many succeeded.
+    /// </summary>
+    public int SynthesizeAll()
     {
+        int done = 0;
         foreach (var c in _characters)
-            c.Synthesize(_inference, _assets);
+            if (c.Synthesize(_inference, _assets)) done++;
         ReclaimSynthesisGarbage();
+        return done;
     }
 
     /// <summary>

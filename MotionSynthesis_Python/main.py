@@ -4,7 +4,7 @@
 Usage::
 
     python main.py train Walk
-    python main.py train --all
+    python main.py train all
     python main.py train Categories
     python main.py evaluate Walk
     python main.py compute-pca
@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import os
+import random
 import sys
 import time
 
@@ -238,33 +239,13 @@ def plot_losses(train_list, eval_list, title):
 
 # Synthesis helpers (motion blending)
 
-def ensure_batch_dim(x):
-    """Ensure tensor has a batch dimension (B, T, F)."""
-    if x.dim() == 2:  # (T, F)
-        x = x.unsqueeze(0)
-    return x
+def loop_to_length(x, target_len):
+    """Repeat a (B, T, F) sequence until it has target_len frames.
 
-
-def pad_to_length(x, target_len):
-    """Zero-pad sequence to target_len along dim=1."""
-    current_len = x.size(1)
-    if current_len == target_len:
-        return x
-    pad_len = target_len - current_len
-    pad_tensor = torch.zeros(x.size(0), pad_len, x.size(2),
-                             device=x.device, dtype=x.dtype)
-    return torch.cat([x, pad_tensor], dim=1)
-
-
-def resize_seq(x, target_len):
-    """Resample sequence along dim=1 using linear interpolation."""
-    if x.size(1) == target_len:
-        return x
-    x = x.permute(0, 2, 1)
-    x = torch.nn.functional.interpolate(
-        x, size=target_len, mode='linear', align_corners=False
-    )
-    return x.permute(0, 2, 1)
+    Repeating keeps the movement at its own pace; stretching would change it.
+    """
+    frames = torch.arange(target_len, device=x.device) % x.size(1)
+    return x[:, frames]
 
 
 def slerp(a, b, t):
@@ -284,124 +265,50 @@ def slerp(a, b, t):
     return result
 
 
-def synthesis(modelWalk, modelJump, modelTurn, modelLookOverShoulder,
-              evalDataWalk, evalDataJump, evalDataTurn, evalDataLookOverShoulder,
-              device):
-    """Cross-action motion blending via encoder feature interpolation."""
+def clip_latent(model, bone_matrices, first_pose):
+    """The numbers a model's decoder works on, for one clip: (B, T, 2H)."""
+    encoded, _ = model.encoder(bone_matrices)
+    first = model.encoder_firstPose(first_pose).unsqueeze(1).expand(-1, encoded.size(1), -1)
+    return model.attention(encoded, first)
 
-    modelWalk.set_evaluation_mode()
-    modelJump.set_evaluation_mode()
-    modelTurn.set_evaluation_mode()
-    modelLookOverShoulder.set_evaluation_mode()
 
+def decode_blend(model, latent_a, latent_b, share_b):
+    """Mix two clips, with share_b between 0 (only a) and 1 (only b) -> (T, V*3)."""
+    length = max(latent_a.size(1), latent_b.size(1))
+    blended = slerp(loop_to_length(latent_a, length), loop_to_length(latent_b, length), share_b)
+    return (model.decoder(blended) + model.decoder.rest_pose).squeeze(0)
+
+
+def synthesis(models, clips, device):
+    """Blend pairs of clips and save the new movements.
+
+    models and clips are dicts with the action names as keys. A file name such as
+    synthesis_Walk_Jump_30_70 means: decoded by the Walk model, 30% Walk and 70% Jump.
+    Without numbers, both clips count equally.
+    """
+    latents = {}
     with torch.no_grad():
-        for _, (bone_matricesWalk, first_pose_walking, _, _) in enumerate(evalDataWalk):
-            bone_matricesWalk = ensure_batch_dim(bone_matricesWalk).to(device)
-            first_pose_walking = first_pose_walking.to(device)
-            encoder_boneWalk, (_, _) = modelWalk.encoder(bone_matricesWalk)
+        for action, model in models.items():
+            model.set_evaluation_mode()
+            bone_matrices, first_pose, _, _ = next(iter(clips[action]))
+            latents[action] = clip_latent(model, bone_matrices.to(device), first_pose.to(device))
 
-        for _, (bone_matricesJump, first_pose_jump, _, _) in enumerate(evalDataJump):
-            bone_matricesJump = ensure_batch_dim(bone_matricesJump).to(device)
-            first_pose_jump = first_pose_jump.to(device)
-            encoder_boneJump, (_, _) = modelJump.encoder(bone_matricesJump)
+        def blend_and_save(decoder, a, b, name, percent_b=50):
+            out = decode_blend(models[decoder], latents[a], latents[b], percent_b / 100)
+            makeFile(out.cpu().numpy(), name)
 
-        for _, (bone_matricesTurn, first_pose_turn, _, _) in enumerate(evalDataTurn):
-            bone_matricesTurn = ensure_batch_dim(bone_matricesTurn).to(device)
-            first_pose_turn = first_pose_turn.to(device)
-            encoder_boneTurn, (_, _) = modelTurn.encoder(bone_matricesTurn)
+        for a, b in (("Walk", "Jump"), ("Jump", "Walk")):
+            blend_and_save(a, a, b, f"synthesis_{a}_{b}")
+            for percent_a in (20, 30, 40, 60, 70, 80):
+                percent_b = 100 - percent_a
+                blend_and_save(a, a, b, f"synthesis_{a}_{b}_{percent_a}_{percent_b}", percent_b)
 
-        for _, (bone_matricesLOS, first_pose_los, _, _) in enumerate(evalDataLookOverShoulder):
-            bone_matricesLOS = ensure_batch_dim(bone_matricesLOS).to(device)
-            first_pose_los = first_pose_los.to(device)
-            encoder_boneLOS, (_, _) = modelLookOverShoulder.encoder(bone_matricesLOS)
+        for a, b in (("Turn", "Walk"), ("Walk", "Turn"),
+                     ("LookOverShoulder", "Walk"), ("Walk", "LookOverShoulder")):
+            blend_and_save(a, a, b, f"synthesis_{a}_{b}")
 
-        rest_walk = first_pose_walking.view(1, 1, -1)
-        rest_jump = first_pose_jump.view(1, 1, -1)
-        rest_turn = first_pose_turn.view(1, 1, -1)
-        rest_los = first_pose_los.view(1, 1, -1)
-
-        def _blend_and_save(enc_a, enc_b, rest, model, name, t=0.5):
-            max_len = max(enc_a.size(1), enc_b.size(1))
-            a = resize_seq(enc_a, max_len)
-            b = resize_seq(enc_b, max_len)
-            blended = slerp(a, b, t)
-            dec_in = torch.cat((blended, blended), dim=-1)
-            out = model.decoder(dec_in) + rest
-            out = out.squeeze(0).cpu().detach().numpy()
-            makeFile(out, name)
-
-        # Walk & Jump blends
-        max_seq_len = max(encoder_boneWalk.size(1), encoder_boneJump.size(1))
-        encoder_boneWalk = resize_seq(encoder_boneWalk, max_seq_len)
-        encoder_boneJump = resize_seq(encoder_boneJump, max_seq_len)
-
-        blended_features_WalkJump = slerp(encoder_boneWalk, encoder_boneJump, 0.5)
-        decoder_inputs_WalkJump = torch.cat((blended_features_WalkJump, blended_features_WalkJump), dim=-1)
-
-        # Jump-style
-        out = modelJump.decoder(decoder_inputs_WalkJump) + rest_jump
-        makeFile(out.squeeze(0).cpu().detach().numpy(), "synthesis_Jump_Walk")
-
-        for t_val, label_a, label_b in [
-            (0.3, "30_70_JumpFirst", "70_30_WalkFirst"),
-            (0.4, "40_60_JumpFirst", "60_40_WalkFirst"),
-            (0.2, "20_80_JumpFirst", "80_20_WalkFirst"),
-        ]:
-            blended1 = slerp(encoder_boneWalk, encoder_boneJump, t_val)
-            blended2 = slerp(encoder_boneWalk, encoder_boneJump, 1 - t_val)
-            dec_in = torch.cat((blended2, blended1), dim=-1)
-            out = (modelJump.decoder(dec_in) + rest_jump).squeeze(0).cpu().detach().numpy()
-            makeFile(out, f"synthesis_Jump_Walk_{label_a}")
-            dec_in = torch.cat((blended1, blended2), dim=-1)
-            out = (modelJump.decoder(dec_in) + rest_jump).squeeze(0).cpu().detach().numpy()
-            makeFile(out, f"synthesis_Jump_Walk_{label_b}")
-
-        # Walk-style of Walk+Jump
-        out = (modelLookOverShoulder.decoder(decoder_inputs_WalkJump) + rest_los).squeeze(0).cpu().detach().numpy()
-        makeFile(out, "synthesis_Walk&Jump_LookOverShoulder")
-
-        out = (modelWalk.decoder(decoder_inputs_WalkJump) + rest_walk).squeeze(0).cpu().detach().numpy()
-        makeFile(out, "synthesis_Walk_Jump")
-
-        for t_val, label_a, label_b in [
-            (0.3, "30_70_JumpFirst", "70_30_WalkFirst"),
-            (0.4, "40_60_JumpFirst", "60_40_WalkFirst"),
-            (0.2, "20_80_JumpFirst", "80_20_WalkFirst"),
-        ]:
-            blended1 = slerp(encoder_boneJump, encoder_boneWalk, t_val)
-            blended2 = slerp(encoder_boneJump, encoder_boneWalk, 1 - t_val)
-            dec_in = torch.cat((blended2, blended1), dim=-1)
-            out = (modelWalk.decoder(dec_in) + rest_walk).squeeze(0).cpu().detach().numpy()
-            makeFile(out, f"synthesis_Walk_Jump_{label_a}")
-            dec_in = torch.cat((blended1, blended2), dim=-1)
-            out = (modelWalk.decoder(dec_in) + rest_walk).squeeze(0).cpu().detach().numpy()
-            makeFile(out, f"synthesis_Walk_Jump_{label_b}")
-
-        # Walk & Turn blends
-        max_seq_len = max(encoder_boneWalk.size(1), encoder_boneTurn.size(1))
-        encoder_boneWalk = resize_seq(encoder_boneWalk, max_seq_len)
-        encoder_boneTurn = resize_seq(encoder_boneTurn, max_seq_len)
-
-        blended_features_WalkTurn = slerp(encoder_boneTurn, encoder_boneWalk, 0.5)
-        decoder_inputs_WalkTurn = torch.cat((blended_features_WalkTurn, blended_features_WalkTurn), dim=-1)
-
-        out = (modelTurn.decoder(decoder_inputs_WalkTurn) + rest_turn).squeeze(0).cpu().detach().numpy()
-        makeFile(out, "synthesis_Turn_Walk")
-        out = (modelWalk.decoder(decoder_inputs_WalkTurn) + rest_walk).squeeze(0).cpu().detach().numpy()
-        makeFile(out, "synthesis_Walk_Turn")
-
-        # Walk & LookOverShoulder blends
-        max_seq_len = max(encoder_boneWalk.size(1), encoder_boneLOS.size(1))
-        encoder_boneWalk = resize_seq(encoder_boneWalk, max_seq_len)
-        encoder_boneLOS = resize_seq(encoder_boneLOS, max_seq_len)
-
-        blended_features_WalkLOS = (encoder_boneWalk + encoder_boneLOS) / 2
-        decoder_inputs_WalkLOS = torch.cat((blended_features_WalkLOS, blended_features_WalkLOS), dim=-1)
-
-        out = (modelLookOverShoulder.decoder(decoder_inputs_WalkLOS) + rest_los).squeeze(0).cpu().detach().numpy()
-        makeFile(out, "synthesis_LookOverShoulder_Walk")
-        out = (modelWalk.decoder(decoder_inputs_WalkLOS) + rest_walk).squeeze(0).cpu().detach().numpy()
-        makeFile(out, "synthesis_Walk_LookOverShoulder")
+        # Walk and Jump, decoded by a model that has seen neither.
+        blend_and_save("LookOverShoulder", "Walk", "Jump", "synthesis_Walk&Jump_LookOverShoulder")
 
 
 def CategoriesSynthesis(model, evalTrain, device):
@@ -422,6 +329,13 @@ def CategoriesSynthesis(model, evalTrain, device):
 
 
 # Subcommand: train
+
+def _set_seed(seed):
+    """Start every random choice of a training from the same point."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)  # also seeds the GPU
+
 
 def cmd_train(args):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -466,6 +380,7 @@ def cmd_train(args):
     # --- Per-action training ---
     for act in actions_to_train:
         cfg = flatten_for_trainer(run_config, act)
+        _set_seed(cfg["seed"])
         _setup_logging(act)
         print(f"\n{'='*70}\n  Training: {act}\n{'='*70}")
 
@@ -537,6 +452,7 @@ def cmd_train(args):
     # --- Categories training ---
     if is_categories or (is_all and not is_per_action):
         cfg = flatten_for_trainer(run_config, "Categories")
+        _set_seed(cfg["seed"])
         _setup_logging("Categories")
         print(f"\n{'='*70}\n  Training: Categories\n{'='*70}")
 
@@ -616,40 +532,71 @@ def cmd_train(args):
 
 # Subcommand: evaluate
 
-def cmd_evaluate(args):
+def _category_clips(all_animations):
+    """One clip per action, each with its category vector."""
+    clips = []
+    for act in ALL_ACTIONS:
+        samples = all_animations.get(act, [])
+        if not samples:
+            print(f"  [SKIP] No data for '{act}'")
+            continue
+        anim = samples[0]
+        clips.append(AnimationCategory(
+            anim.bones_matrices, anim.mesh_data, anim.Avg_mesh,
+            CATEGORY_VECTORS[act], anim.character_name, anim.action_name,
+            rest_pose=anim.rest_pose,
+        ))
+    return clips
+
+
+def cmd_evaluate(args, checkpoints_dir=SUBMITTED_CHECKPOINTS_DIR):
+    from training.trainer import evaluate_epoch
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     _print_device_info(device)
 
     all_animations = load_animations_from_folders(BASE_NPY_PATH, device)
-    actions = ALL_ACTIONS if args.action is None else [args.action]
+    if args.action is None or args.action == "all":
+        actions = ALL_ACTIONS + ["Categories"]
+    elif args.action == "per-action":
+        actions = ALL_ACTIONS
+    else:
+        actions = [args.action]
 
     for act in actions:
-        model_path = os.path.join(SUBMITTED_CHECKPOINTS_DIR, f"best_model_{act}.pth")
+        model_path = os.path.join(checkpoints_dir, f"best_model_{act}.pth")
         if not os.path.exists(model_path):
             print(f"[SKIP] {model_path} not found")
+            continue
+
+        is_categories = act == "Categories"
+        clips = _category_clips(all_animations) if is_categories else all_animations.get(act, [])[:1]
+        if not clips:
+            print(f"  [SKIP] No animation data for '{act}' - cannot evaluate")
             continue
 
         model = load_checkpoint(model_path, device)
         model.eval()
 
-        samples = all_animations.get(act, [])
-        if not samples:
-            print(f"  [SKIP] No animation data for '{act}' - cannot evaluate")
-            continue
-        eval_loader = DataLoader(CustomDataset(samples[:1]), 1, shuffle=False)
-        geom = get_geometry_data_for_animation(samples[0], device, BASE_NPY_PATH)
-        faces_t, rest_t, n_v, init_vol, L, edges, rel = geom
+        geometry = {clip.action_name: get_geometry_data_for_animation(clip, device, BASE_NPY_PATH)
+                    for clip in clips}
+        if is_categories:
+            geometry_args = {"geometry_per_action": geometry}
+        else:
+            faces_t, rest_t, n_v, init_vol, L, edges, rel = geometry[act]
+            geometry_args = dict(
+                faces_tensor=faces_t, rest_pose_tensor=rest_t, L=L,
+                num_vertices=n_v, initial_volume=init_vol,
+                edges=edges, rest_edge_lengths=rel,
+            )
 
-        from training.trainer import evaluate_epoch
         result = evaluate_epoch(
-            model, eval_loader, nn.MSELoss(), device,
-            faces_tensor=faces_t, rest_pose_tensor=rest_t, L=L,
-            num_vertices=n_v, initial_volume=init_vol,
-            edges=edges, rest_edge_lengths=rel,
+            model, DataLoader(CustomDataset(clips), 1, shuffle=False), nn.MSELoss(), device,
             vol_weight=0.01, curv_weight=0.01, edge_weight=0.02,
-            mode="taketime",
+            mode="taketime", **geometry_args,
         )
-        print(f"\n{act}: DistPer={result['disperglobal']:.2f}%  "
+        label = f"{act} (average of {len(clips)} clips)" if is_categories else act
+        print(f"\n{label}: DistPer={result['disperglobal']:.2f}%  "
               f"MSE={result['mse']:.6f}  Vol={result['volume']:.6f}  "
               f"Curv={result['curv']:.6f}  Edge={result['edge']:.6f}")
 
@@ -670,11 +617,11 @@ def cmd_compute_pca(args):
 # Subcommand: train-evaluate
 
 def cmd_train_evaluate(args):
-    """Train then evaluate in sequence."""
+    """Train, then evaluate the models that were just trained."""
     print(f"\n{'='*70}\n  Phase 1: Training\n{'='*70}")
     cmd_train(args)
     print(f"\n{'='*70}\n  Phase 2: Evaluation\n{'='*70}")
-    cmd_evaluate(args)
+    cmd_evaluate(args, TRAINED_MODELS_DIR)
 
 
 # Subcommand: synthesis
@@ -703,12 +650,7 @@ def cmd_synthesis(args):
         eval_loaders[act] = DataLoader(CustomDataset(samples[:1]), 1, shuffle=False)
 
     print(f"\nRunning cross-action synthesis...")
-    synthesis(
-        models["Walk"], models["Jump"], models["Turn"], models["LookOverShoulder"],
-        eval_loaders["Walk"], eval_loaders["Jump"],
-        eval_loaders["Turn"], eval_loaders["LookOverShoulder"],
-        device,
-    )
+    synthesis(models, eval_loaders, device)
     print("Synthesis complete.")
 
     # Categories synthesis
@@ -716,19 +658,7 @@ def cmd_synthesis(args):
     if os.path.exists(cat_model_path):
         cat_model = load_checkpoint(cat_model_path, device)
 
-        cat_animations = []
-        for act in ALL_ACTIONS:
-            samples = all_animations.get(act, [])
-            if not samples:
-                print(f"  [SKIP] No data for '{act}' - skipping categories synthesis")
-                continue
-            anim = samples[0]
-            cat_anim = AnimationCategory(
-                anim.bones_matrices, anim.mesh_data, anim.Avg_mesh,
-                CATEGORY_VECTORS[act], anim.character_name, anim.action_name,
-                rest_pose=anim.rest_pose,
-            )
-            cat_animations.append(cat_anim)
+        cat_animations = _category_clips(all_animations)
         cat_loader = DataLoader(CustomDataset(cat_animations[:1]), 1, shuffle=False)
         CategoriesSynthesis(cat_model, cat_loader, device)
         print("Categories synthesis complete.")
@@ -754,7 +684,7 @@ def build_parser():
     # evaluate
     p_eval = sub.add_parser("evaluate", help="Evaluate a trained model")
     p_eval.add_argument("action", nargs="?", default=None,
-                        help="Action name or omit for all")
+                        help="Walk / Jump / Turn / LookOverShoulder / Categories / per-action / all")
 
     # compute-pca
     p_pca = sub.add_parser("compute-pca", help="Compute PCA basis for decoder subspace")

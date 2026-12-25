@@ -44,8 +44,7 @@ architecture:
 training:
   mode: "per_action"                        # "per_action" | "categories"
 
-  seed: 42
-  train_ratio: 0.8
+  seed: 42                                  # starting weights, clip order, dropout and bone noise
   geometry_in_gradient: true
   use_early_stopping: true
   use_scheduler: true

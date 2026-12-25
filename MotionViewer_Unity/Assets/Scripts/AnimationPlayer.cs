@@ -57,27 +57,26 @@ public class AnimationPlayer : MonoBehaviour
         _elapsed += Time.deltaTime;
         float frameDuration = 1f / fps;
 
-        while (_elapsed >= frameDuration)
+        int steps = Mathf.FloorToInt(_elapsed / frameDuration);
+        if (steps == 0) return;
+        _elapsed -= steps * frameDuration;
+
+        // After a slow Unity frame several animation frames may be due. Only the last
+        // one is ever seen, so go straight to it.
+        _currentFrame += steps;
+        if (_currentFrame >= _totalFrames)
         {
-            _elapsed -= frameDuration;
-            _currentFrame++;
-
-            if (_currentFrame >= _totalFrames)
+            if (loop)
             {
-                if (loop)
-                {
-                    _currentFrame = 0;
-                }
-                else
-                {
-                    _currentFrame = _totalFrames - 1;
-                    _isPlaying = false;
-                    return;
-                }
+                _currentFrame %= _totalFrames;
             }
-
-            meshDeformer.ApplyFrame(_currentFrame);
+            else
+            {
+                _currentFrame = _totalFrames - 1;
+                _isPlaying = false;
+            }
         }
+        meshDeformer.ApplyFrame(_currentFrame);
     }
 
     /// <summary>

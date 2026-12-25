@@ -66,11 +66,13 @@ def build_sparse_laplacian_matrix(num_vertices, faces):
 
 # Volume loss
 
-def mesh_volume_from_faces_torch(vertices, faces, device="cuda"):
+def mesh_volume_from_faces_torch(vertices, faces, device=None):
     """Absolute volume of a closed triangle mesh via the signed-tetrahedron sum.
 
-    vertices (V, 3) float, faces (F, 3) long -> scalar Tensor.
+    vertices (V, 3) float, faces (F, 3) long -> scalar Tensor on ``device``
+    (default: wherever the vertices are).
     """
+    device = vertices.device if device is None else device
     vertices = vertices.to(device)
     faces = faces.to(device)
     tri = vertices[faces]                                    # (F, 3, 3)

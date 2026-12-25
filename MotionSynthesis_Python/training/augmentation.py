@@ -12,6 +12,7 @@ def inject_bone_noise(bone_matrices, sigma=0.01, num_bones=100):
 
     bone_matrices is (B, T, num_bones*16) flattened 4x4 transforms; sigma is the
     noise std (0.01 ~= 0.6 deg). Returns the same shape with valid rotations.
+    Unused bone slots (all zeros) stay zero.
     """
     if sigma <= 0:
         return bone_matrices
@@ -26,7 +27,10 @@ def inject_bone_noise(bone_matrices, sigma=0.01, num_bones=100):
     det = torch.det(U @ Vh)
     sign = det.sign().unsqueeze(-1).unsqueeze(-1)
     U = U * sign
-    mat[:, :, :, :3, :3] = U @ Vh
+    # A character with fewer than num_bones bones leaves the other slots zero. Noise
+    # alone would turn each of them into a random rotation, so they are left out.
+    is_used = rot.abs().amax(dim=(-2, -1), keepdim=True) > 0
+    mat[:, :, :, :3, :3] = torch.where(is_used, U @ Vh, rot)
     return mat.view(B, T, F_)
 
 

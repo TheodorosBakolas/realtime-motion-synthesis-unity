@@ -163,13 +163,14 @@ public class CharacterInstance
         Debug.Log($"[CharacterInstance {Id}] Synthesize: decoder={DecoderName(SelectedDecoder)}, " +
                   $"weights=[{weights[0]:F2}, {weights[1]:F2}, {weights[2]:F2}, {weights[3]:F2}]");
 
+        LastStatus = "Synthesis failed (see the log)"; // unless a helper gives a better reason
         Vector3[][] frames =
             (SelectedDecoder == CATEGORIES_DECODER)
                 ? SynthesizeWithCategories(shared, assets, weights, activeCount)
                 : SynthesizeWithBaseDecoder(shared, assets, weights, activeCount, SelectedDecoder);
 
         if (frames == null)
-            return false; // LastStatus already set by the helper.
+            return false;
 
         sw.Stop();
         long inferMs = sw.ElapsedMilliseconds;

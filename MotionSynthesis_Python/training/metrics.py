@@ -141,23 +141,18 @@ def DistPerFast(
             V = A_orig.shape[1]
 
         # Chunked accumulation
-        num_sq_cpu = torch.zeros(T, dtype=torch.float32)
-        den_sq_cpu = torch.zeros(T, dtype=torch.float32)
+        num_sq = torch.zeros((), dtype=torch.float64)
+        den_sq = torch.zeros((), dtype=torch.float64)
 
         for v0 in range(0, V, chunk_vertices):
             v1 = min(v0 + chunk_vertices, V)
             diff_oa = A_orig[:, v0:v1, :] - A_approx[:, v0:v1, :]
             diff_og = A_orig[:, v0:v1, :] - avg_mesh[v0:v1, :].unsqueeze(0)
-            num_sq_cpu += (diff_oa * diff_oa).sum(dim=(1, 2)).cpu()
-            den_sq_cpu += (diff_og * diff_og).sum(dim=(1, 2)).cpu()
+            num_sq += (diff_oa * diff_oa).sum().cpu()
+            den_sq += (diff_og * diff_og).sum().cpu()
 
-        # clamp so that a static frame (zero denominator) stays finite after sqrt/div.
-        den_sq_cpu.clamp_(min=1e-12)
-        num_per_frame = torch.sqrt(num_sq_cpu)
-        den_per_frame = torch.sqrt(den_sq_cpu)
-
-        num = num_per_frame.mean().item()
-        den = den_per_frame.mean().item()
-        value = 100.0 * (num / (den + 1e-8))
+        # The sums cover the whole clip before the root is taken, as in DistPer.
+        # eps guards the ratio so that a static clip (zero denominator) stays finite.
+        value = 100.0 * torch.sqrt(num_sq).item() / (torch.sqrt(den_sq).item() + 1e-8)
 
         return torch.tensor(value, device=device)

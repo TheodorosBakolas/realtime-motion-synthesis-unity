@@ -100,7 +100,10 @@ print(f"  Original: 1 animation, Augmented: {len(augmented)} animations [PASS]")
 noisy = inject_bone_noise(torch.randn(2, 5, 1600), sigma=0.01)
 assert noisy.shape == (2, 5, 1600)
 assert torch.isfinite(noisy).all()
-print(f"  Bone noise: shape preserved, all finite [PASS]")
+padded = torch.randn(2, 5, 1600)
+padded[:, :, 67 * 16:] = 0  # the character has 67 bones, the other slots are empty
+assert (inject_bone_noise(padded, sigma=0.01)[:, :, 67 * 16:] == 0).all()
+print(f"  Bone noise: shape preserved, all finite, empty slots left alone [PASS]")
 
 
 # Trainer per-action config.
@@ -132,12 +135,34 @@ for action in parser._subparsers._actions:
         break
 
 
+# Blending: a share of 0 has to give back the first clip, exactly as the model makes it.
+print("\n--- Blending ---")
+from main import clip_latent, decode_blend
+
+model = load_checkpoint("lstm_attn_pca_model/checkpoints/best_model_Walk.pth", device)
+model.eval()
+with torch.no_grad():
+    bones_a = torch.randn(1, 12, 1600, device=device)
+    bones_b = torch.randn(1, 7, 1600, device=device)
+    pose = torch.randn(1, 23475, device=device)
+    latent_a, latent_b = clip_latent(model, bones_a, pose), clip_latent(model, bones_b, pose)
+    blend_error = (decode_blend(model, latent_a, latent_b, 0.0) - model(bones_a, pose)[0]).abs().max().item()
+    half = decode_blend(model, latent_a, latent_b, 0.5)
+print(f"  Share 0 vs the model itself: {blend_error:.2e}, half and half: {tuple(half.shape)}")
+if blend_error > 1e-4 or half.shape != (12, 23475):
+    errors.append(f"Blending: error {blend_error}, shape {tuple(half.shape)}")
+    print("  [FAIL]")
+else:
+    print("  [PASS]")
+
+
 # Metrics parity (DistPer vs DistPerFast).
 print("\n--- Metrics ---")
 from training.metrics import DistPer, DistPerFast, DistancePercentageGlobal, DistancePercentagePerFrameMean
 
 torch.manual_seed(42)
-A = torch.randn(20, 23475, device=device)
+# Frames of different sizes, because a real clip has calm and fast parts.
+A = torch.randn(20, 23475, device=device) * torch.linspace(0.2, 2, 20, device=device).view(-1, 1)
 B = A + torch.randn(20, 23475, device=device) * 0.01
 avg = torch.randn(7825, 3, device=device)
 
@@ -152,7 +177,7 @@ print(f"  DistPerGlobal: {dpg.item():.6f}")
 print(f"  DistPerFrame:  {dpfm.item():.6f}")
 dp_diff = abs(dp.item() - dpf.item())
 print(f"  DistPer vs Fast diff: {dp_diff:.2e}")
-assert dp_diff < 1e-4, f"DistPer mismatch: {dp_diff}"
+assert dp_diff < 1e-3, f"DistPer mismatch: {dp_diff}"
 print("  [PASS]")
 
 

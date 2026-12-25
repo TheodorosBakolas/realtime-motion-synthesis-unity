@@ -82,6 +82,8 @@ def _parse_scalar(value: str) -> Any:
         return False
     if (value.startswith('"') and value.endswith('"')) or (value.startswith("'") and value.endswith("'")):
         return value[1:-1]
+    if value == "{}":
+        return {}
     if value.startswith("[") and value.endswith("]"):
         inner = value[1:-1].strip()
         if not inner:
@@ -305,7 +307,6 @@ def flatten_for_trainer(cfg: dict[str, Any], action_name: str | None = None) -> 
         "pin_memory": gpu.get("pin_memory", True),
         "num_workers": gpu.get("num_workers", 2),
         "grad_clip_max_norm": gpu.get("grad_clip_max_norm", 50.0),
-        "train_ratio": training.get("train_ratio", 0.8),
         "seed": training.get("seed", 42),
         "pca_basis_dir": paths.get("pca_basis", "pca_basis"),
         "training_history_dir": paths.get("training_history", "training_history"),
