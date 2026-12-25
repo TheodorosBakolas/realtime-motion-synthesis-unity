@@ -4,7 +4,7 @@ A neural network that animates 3D characters live in Unity and blends their move
 
 This is my master's thesis in Computer Science and Engineering at the University of Ioannina (2026), supervised by Professor Ioannis Fudos and graded 10/10.
 
-![Three armoured characters moving in the Unity app, with sliders for mixing their movements](images/app.png)
+<img alt="Three armoured characters walking, jumping and turning in the Unity app, next to the sliders that mix their movements" src="images/demo.webp" width="100%">
 
 ## What it does
 
@@ -25,7 +25,12 @@ Speed was measured on an NVIDIA RTX 3060 Ti. The network was trained and tested 
 
 ## How it works
 
-![The training steps in Python, and the steps that run live in Unity](images/pipeline.png)
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/pipeline-dark.webp">
+  <img alt="The four training steps in Python, and the four steps that run live in Unity" src="images/pipeline-light.webp" width="100%">
+</picture>
+</p>
 
 1. **Training (Python, PyTorch):** the network learns to turn the movement of the bones into the movement of the surface.
 2. **Export (ONNX):** only the small part that draws the movement is exported, together with a compact description of each frame.
